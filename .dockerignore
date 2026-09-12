@@ -14,3 +14,4 @@ data
 .env.*
 !.env.example
 CLAUDE.md
+tests

@@ -28,6 +28,25 @@ from cryptography.fernet import Fernet, InvalidToken
 
 logger = logging.getLogger("custom-ai-desc")
 
+# --- Batch timing knobs ------------------------------------------------------
+# Module-level so a test can shorten them (the batch's real timings are minutes)
+# and so the recovery window can be reasoned about in one place.  BACKOFF_*,
+# SERVER_BACKOFF and MAX_BACKOFF_ROUNDS were locals inside run_batch(); they are
+# read, never assigned, by the worker/supervisor/wait-loop code below.
+BACKOFF_SCHEDULE = [5, 10, 30, 60]      # connection-error backoff, seconds
+SERVER_BACKOFF = [30, 60, 120, 300]     # 5xx backoff, seconds
+MAX_BACKOFF_ROUNDS = 5                  # give up on a provider after this many rounds
+SUPERVISOR_INTERVAL = 30.0              # seconds between supervisor cycles
+RECOVERY_GRACE = 75.0                   # how long the wait loop waits for an
+                                        # exhausted provider to come back — must
+                                        # span at least two supervisor cycles
+MAX_RECOVERY_WINDOWS = 3                # how many recovery windows one run may
+                                        # open without completing an asset; keeps
+                                        # a flapping provider bounded while still
+                                        # giving each dip a real window
+STALL_LIMIT = 1800.0                    # workers alive but nothing completing for
+                                        # this long -> end the run
+
 MONTHS_PT = {
     1: "janeiro", 2: "fevereiro", 3: "março", 4: "abril",
     5: "maio", 6: "junho", 7: "julho", 8: "agosto",
@@ -1506,8 +1525,6 @@ class ProcessingEngine:
             for asset in final:
                 queue.put_nowait(asset)
 
-            BACKOFF_SCHEDULE = [5, 10, 30, 60]  # seconds
-            MAX_BACKOFF_ROUNDS = 5  # give up on provider after this many consecutive backoff cycles
             retry_counts: dict[str, int] = {}  # asset_id -> re-queue count
 
             async def worker(worker_provider_id: int):
@@ -1553,7 +1570,6 @@ class ProcessingEngine:
                             # (e.g. GPU VRAM exhausted). Health-checking is useless
                             # here (GET /models returns 200 anyway). Just wait with
                             # longer delays and let the resource contention resolve.
-                            SERVER_BACKOFF = [30, 60, 120, 300]  # seconds
                             attempt = 0
                             while not self._stop_event.is_set() and attempt < MAX_BACKOFF_ROUNDS:
                                 delay = SERVER_BACKOFF[min(attempt, len(SERVER_BACKOFF) - 1)]
@@ -1642,13 +1658,20 @@ class ProcessingEngine:
             # Track active worker task set for supervisor to extend
             active_workers: set[asyncio.Task] = set()
 
+            # Set by the wait loop just before it drains the queue, so a
+            # supervisor cycle that is already in flight cannot put a worker
+            # onto a queue that is being emptied.
+            giving_up = False
+
             def spawn_workers(provider_id: int, target: int) -> int:
                 """Top a provider up to `target` live workers.
 
                 Idempotent: spawns only the deficit, so calling it on every
-                30s supervisor cycle cannot pile up workers.  Returns how many
+                supervisor cycle cannot pile up workers.  Returns how many
                 were spawned.
                 """
+                if giving_up:
+                    return 0
                 deficit = target - live_workers.get(provider_id, 0)
                 if deficit <= 0:
                     return 0
@@ -1678,7 +1701,7 @@ class ProcessingEngine:
                 while True:
                     if self._stop_event.is_set():
                         return
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(SUPERVISOR_INTERVAL)
                     if self._stop_event.is_set():
                         return
 
@@ -1794,14 +1817,100 @@ class ProcessingEngine:
                     )
                     if all_backoff:
                         self.progress.message = "Waiting for providers..."
-                    elif not queue.empty():
+                    elif not queue.empty() and any(live_workers.values()):
+                        # Only claim to be processing while something actually
+                        # is: with no live workers the wait loop owns the
+                        # message (it publishes the recovery countdown), and
+                        # overwriting it every cycle would both flicker and lie.
                         remaining = queue.qsize()
                         self.progress.message = f"Processing {remaining} remaining..."
 
+            async def fail_remaining(reason: str):
+                """Mark every still-queued asset failed and empty the queue.
+
+                The queue is collected in one synchronous burst before the
+                first await, so no worker can pull an asset out from under a
+                half-finished drain.  Each write is guarded: one sqlite error
+                must not abort run_batch() before finish_run() runs, and
+                progress.failed is only incremented once the row is written.
+                """
+                stuck = []
+                while True:
+                    try:
+                        stuck.append(queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                if not stuck:
+                    return
+                logger.warning(
+                    f"Marking {len(stuck)} queued assets failed ({reason})"
+                )
+                for asset in stuck:
+                    try:
+                        await self.db.async_mark_failed(
+                            asset["id"], f"all_providers_exhausted: {reason}",
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            f"Could not mark {asset['id']} failed: {exc}"
+                        )
+                        continue
+                    self.progress.failed += 1
+
             supervisor_task = asyncio.create_task(supervisor())
 
-            # Wait for all workers + supervisor to complete
-            while active_workers or not supervisor_task.done():
+            def exhausted_provider_ids() -> list:
+                return [
+                    pid for pid, ps in self.progress.provider_stats.items()
+                    if ps.get("status") == "exhausted"
+                ]
+
+            def recovery_plausible(check_db: bool = False) -> bool:
+                """Can anything still bring a provider back on its own?
+
+                Only the supervisor's "exhausted" branch does that, and only
+                for a provider it has marked "exhausted".  "disabled" means
+                either the user toggled it off or the pool disabled it for a
+                permanent 401/403/404/model-not-found — a health check will
+                never clear either, so don't wait on those.
+
+                check_db is passed once, when arming the window: a provider the
+                operator has just toggled off still carries status "exhausted"
+                until the supervisor's next cycle rewrites it, so the DB's
+                `enabled` flag (user intent, no secrets decrypted) is consulted
+                before committing to a wait.  Later ticks use the cheap
+                in-memory status only.
+                """
+                if supervisor_task.done():
+                    return False
+                pids = exhausted_provider_ids()
+                if not pids:
+                    return False
+                if check_db:
+                    try:
+                        enabled = {
+                            p["id"] for p in self.db.get_providers()
+                            if p.get("enabled")
+                        }
+                    except Exception:
+                        return True  # DB unreadable — trust the status signal
+                    return any(pid in enabled for pid in pids)
+                return True
+
+            grace_deadline: Optional[float] = None
+            countdown_shown = False
+            windows_used = 0
+            last_completed = self.progress.done + self.progress.failed
+            last_completion_at = time.monotonic()
+            gave_up_reason: Optional[str] = None
+
+            # Wait for all workers to finish.  `while True` with explicit
+            # breaks, not `while active_workers or not supervisor_task.done()`:
+            # with that header a supervisor that raised while the worker set was
+            # empty skipped the body entirely, so the queue was never drained
+            # and the exception re-raised out of the shutdown await below,
+            # past finish_run()/set_last_run_timestamp().
+            while True:
                 done_workers = {t for t in active_workers if t.done()}
                 active_workers -= done_workers
                 for t in done_workers:
@@ -1812,31 +1921,125 @@ class ProcessingEngine:
                     except Exception as exc:
                         logger.error(f"Worker crashed: {exc}")
 
+                # Real work resets both clocks.  Keyed on completions, never on
+                # workers merely reappearing: a provider that gets respawned
+                # every cycle and dies again immediately must not be able to
+                # extend the run forever.
+                completed = self.progress.done + self.progress.failed
+                if completed != last_completed:
+                    last_completed = completed
+                    last_completion_at = time.monotonic()
+                    if grace_deadline is not None:
+                        logger.info(
+                            "A provider is producing again — closing the "
+                            "recovery window"
+                        )
+                        grace_deadline = None
+                    # Real progress earns a fresh budget of windows.
+                    windows_used = 0
+
                 if not active_workers and queue.empty():
                     break
 
-                # All workers exited but queue still has items —
-                # all providers exhausted/disabled, mark remaining as failed
-                if not active_workers and not queue.empty():
-                    remaining = queue.qsize()
-                    logger.warning(
-                        f"All workers exited with {remaining} assets "
-                        f"still in queue — marking as failed"
+                starved = not active_workers  # ...and the queue is non-empty
+
+                if not starved and grace_deadline is not None:
+                    # Falling edge: the supervisor got workers back.  Retire
+                    # this window so the NEXT starvation episode arms a fresh
+                    # one -- a flapping provider must get a real window per dip,
+                    # not inherit an expired deadline and be written off
+                    # instantly.  Budgeted by windows_used so it stays bounded
+                    # even if nothing ever completes.
+                    grace_deadline = None
+                    windows_used += 1
+                    logger.info(
+                        f"Workers are back — recovery window closed "
+                        f"({windows_used}/{MAX_RECOVERY_WINDOWS} used)"
                     )
-                    while not queue.empty():
-                        try:
-                            stuck = queue.get_nowait()
-                            await self.db.async_mark_failed(
-                                stuck["id"], "all_providers_exhausted",
-                            )
-                            self.progress.failed += 1
-                        except asyncio.QueueEmpty:
-                            break
+
+                if countdown_shown and not starved:
+                    # Workers are back; stop showing a countdown that is no
+                    # longer ticking.
+                    self.progress.message = (
+                        f"Processing {queue.qsize()} remaining..."
+                    )
+                    countdown_shown = False
+
+                if self._stop_event.is_set():
+                    # User pressed Stop: leave the queue alone (an unrecorded
+                    # asset is retried next run, exactly like a failed one) and
+                    # get out now, without waiting out any grace window.  NOT
+                    # gated on `starved`: a worker wedged in a non-cancellable
+                    # call would otherwise make Stop inert, and the cancel/
+                    # teardown below is what tears it down.
+                    break
+
+                if starved:
+                    # A provider whose workers exhausted connection backoff is
+                    # not dead: the supervisor health-checks and respawns it —
+                    # but only on its own cycle.  Give it a bounded window
+                    # before writing the rest of the queue off.
+                    if (grace_deadline is None
+                            and windows_used < MAX_RECOVERY_WINDOWS
+                            and recovery_plausible(check_db=True)):
+                        grace_deadline = time.monotonic() + RECOVERY_GRACE
+                        logger.warning(
+                            f"All workers exited with {queue.qsize()} assets "
+                            f"queued; provider(s) "
+                            f"{exhausted_provider_ids()} exhausted — waiting up "
+                            f"to {int(RECOVERY_GRACE)}s for one to come back"
+                        )
+
+                    if grace_deadline is None:
+                        gave_up_reason = (
+                            f"provider(s) kept dropping out after "
+                            f"{MAX_RECOVERY_WINDOWS} recovery windows"
+                            if windows_used >= MAX_RECOVERY_WINDOWS
+                            else "no provider left that can recover"
+                        )
+                    elif not recovery_plausible():
+                        gave_up_reason = "no provider left that can recover"
+                    elif time.monotonic() < grace_deadline:
+                        left = int(grace_deadline - time.monotonic()) + 1
+                        self.progress.message = (
+                            f"All providers unreachable — waiting {left}s for "
+                            f"one to come back ({queue.qsize()} assets on hold)"
+                        )
+                        countdown_shown = True
+                        await asyncio.sleep(1)
+                        continue
+                    else:
+                        gave_up_reason = (
+                            f"no provider recovered within "
+                            f"{int(RECOVERY_GRACE)}s"
+                        )
+                elif time.monotonic() - last_completion_at > STALL_LIMIT:
+                    # Hard ceiling: workers are alive but the batch has not
+                    # completed a single asset in a very long time (e.g. a
+                    # provider stuck in the 5xx retry loop above, which never
+                    # exits, or respawn churn on a permanently broken one).
+                    gave_up_reason = (
+                        f"no asset completed in {int(STALL_LIMIT)}s with "
+                        f"{queue.qsize()} still queued"
+                    )
+
+                if gave_up_reason:
+                    logger.error(f"Ending run early: {gave_up_reason}")
+                    # Stop the supervisor before the drain.  fail_remaining()
+                    # awaits per asset, and a supervisor resuming mid-drain
+                    # could spawn a worker that pops an asset the drain has not
+                    # reached yet — that asset would end the run with no row at
+                    # all.  giving_up also gates spawn_workers().
+                    giving_up = True
+                    if not supervisor_task.done():
+                        supervisor_task.cancel()
+                    await fail_remaining(gave_up_reason)
                     break
 
                 await asyncio.sleep(1)
 
             # Cancel supervisor and any zombie workers
+            giving_up = True
             if not supervisor_task.done():
                 supervisor_task.cancel()
             for t in active_workers:
@@ -1847,6 +2050,10 @@ class ProcessingEngine:
                     await t
                 except asyncio.CancelledError:
                     pass
+                except Exception as exc:
+                    logger.error(
+                        f"Task raised during shutdown: {exc}", exc_info=True,
+                    )
 
             self.db.finish_run(
                 run_id, self.progress.total,
@@ -1860,8 +2067,12 @@ class ProcessingEngine:
                 "failed": self.progress.failed,
                 "skipped": self.progress.skipped,
             }
-            self.progress.message = "Batch complete"
-            logger.info(f"Batch complete: {stats}")
+            if gave_up_reason:
+                self.progress.message = f"Batch ended early: {gave_up_reason}"
+                logger.warning(f"Batch ended early ({gave_up_reason}): {stats}")
+            else:
+                self.progress.message = "Batch complete"
+                logger.info(f"Batch complete: {stats}")
             return stats
 
         except Exception as e:
