@@ -1,0 +1,16 @@
+# The Dockerfile does `COPY . .`, so without this the image would carry the
+# git history, the docs tree and any local state/bytecode.
+.git
+.gitignore
+__pycache__
+**/__pycache__
+*.py[cod]
+docs
+data
+*.db
+*.db-journal
+*.db-wal
+.env
+.env.*
+!.env.example
+CLAUDE.md

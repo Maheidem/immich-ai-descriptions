@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import random
 import time as _time
@@ -81,10 +82,19 @@ def _migrate_old_config():
         return
 
     model = config.get("llm_model", "qwen3.5-4b")
-    concurrency = int(config.get("llm_concurrency", "4"))
-    timeout = int(config.get("llm_timeout", "120"))
-    max_tokens = int(config.get("max_tokens", "500"))
-    temperature = float(config.get("temperature", "0.7"))
+    # Same crash class as Bug 1: these run at boot inside lifespan, so a bad
+    # legacy value here would take the whole app down on startup.
+    def _legacy(key, dflt, cast):
+        try:
+            return cast(str(config.get(key, dflt)).strip())
+        except (TypeError, ValueError):
+            logger.warning(f"Legacy config {key}={config.get(key)!r} invalid, using {dflt}")
+            return cast(dflt)
+
+    concurrency = _legacy("llm_concurrency", "4", int)
+    timeout = _legacy("llm_timeout", "120", int)
+    max_tokens = _legacy("max_tokens", "500", int)
+    temperature = _legacy("temperature", "0.7", float)
 
     for ep in endpoints:
         state_db.add_provider({
@@ -123,11 +133,14 @@ async def lifespan(app: FastAPI):
     except asyncio.CancelledError:
         pass
     if _task and not _task.done():
-        engine.stop()
+        active = _get_active_engine()
+        if active:
+            active.stop()
         await asyncio.sleep(1)
     if _audit_task and not _audit_task.done():
-        if engine:
-            engine._stop_event.set()
+        audit_engine = _running_audit_engine or engine
+        if audit_engine:
+            audit_engine._stop_event.set()
         await asyncio.sleep(1)
     if immich:
         await immich.close()
@@ -150,7 +163,8 @@ async def dashboard(request: Request):
     stats = state_db.get_stats() if state_db else {}
     runs = state_db.get_runs(5) if state_db else []
     recent = state_db.get_recent(20) if state_db else []
-    progress = engine.progress if engine else None
+    active = _get_active_engine()
+    progress = active.progress if active else None
 
     return templates.TemplateResponse(request, "index.html", {
         "config": config,
@@ -226,19 +240,125 @@ async def recent_partial():
 
 # --- Settings ---
 
+# Config values are stored as TEXT. DEFAULT_CONFIG is the source of truth for which
+# keys exist, and each key's kind is inferred from the shape of its default, so a new
+# numeric setting is validated/coerced without touching a hardcoded list here.
+_BOOL_TRUE = {"true", "1", "on", "yes"}
+_BOOL_FALSE = {"false", "0", "off", "no"}
+
+
+def _config_kind(key: str):
+    """bool/int/float for a key whose default looks boolean or numeric, else None
+    (free-form text such as prompt_template)."""
+    default = DEFAULT_CONFIG.get(key)
+    if not isinstance(default, str):
+        return None
+    if default.strip().lower() in ("true", "false"):
+        return bool
+    for cast in (int, float):
+        try:
+            cast(default)
+            return cast
+        except ValueError:
+            continue
+    return None
+
+
+# Bounds for numeric settings, applied on the way IN (_validate_config_value)
+# and again on the way OUT (_num_config) so a pre-fix database cannot bypass
+# them.  An upper bound matters as much as a lower one: watch_interval_hours
+# with no maximum lets sleep(hours*3600) become effectively "never fire".
+_CONFIG_BOUNDS = {
+    "watch_interval_hours": (1, 8760),      # >=1h, <=1 year
+    "min_words": (1, 10000),
+    "max_words": (1, 10000),
+    "max_people": (0, 100),
+    "nearby_window_minutes": (0, 1440),
+    "repetition_threshold": (0.0, 1.0),
+    "ocr_min_score": (0.0, 1.0),
+}
+
+
+def _validate_config_value(key: str, raw):
+    """Normalise a submitted config value; returns (value, error).
+
+    Validating on the way IN is what keeps a blank or malformed numeric field from
+    being persisted as "" / "abc" and blowing up a later int()/float() read.
+    """
+    kind = _config_kind(key)
+    if kind is None:
+        return raw, None
+    text = str(raw or "").strip()
+    if kind is bool:
+        if text.lower() in _BOOL_TRUE:
+            return "true", None
+        if text.lower() in _BOOL_FALSE:
+            return "false", None
+        return None, "must be true or false"
+    if not text:
+        return None, "cannot be empty"
+    try:
+        value = kind(text)
+    except ValueError:
+        return None, ("must be a whole number" if kind is int else "must be a number")
+    # float() also accepts "nan"/"inf"/"1e400"; those pass a >=0 test and then
+    # silently poison every downstream comparison.
+    if kind is float and not math.isfinite(value):
+        return None, "must be a finite number"
+    lo, hi = _CONFIG_BOUNDS.get(key, (0, None))
+    if lo is not None and value < lo:
+        return None, f"must be at least {lo}"
+    if hi is not None and value > hi:
+        return None, f"must be at most {hi}"
+    return str(value), None
+
+
+def _num_config(key: str, cast=int, minimum=None):
+    """Read a numeric config value, never raising on a malformed stored value.
+
+    Delegates to StateDB.get_config_int / get_config_float so this module and
+    the engine cannot drift apart on coercion semantics, and applies the same
+    _CONFIG_BOUNDS used to validate the value on input.  Defensive on purpose:
+    a pre-fix database can still hold a "" written by the old save_settings,
+    and in _scheduler a raising int() killed the coroutine outright.
+    """
+    default = cast(DEFAULT_CONFIG[key])
+    lo, hi = _CONFIG_BOUNDS.get(key, (minimum, None))
+    if minimum is not None:
+        lo = minimum if lo is None else max(lo, minimum)
+    if state_db is None:
+        return default
+    if cast is float:
+        return state_db.get_config_float(key, default, minimum=lo, maximum=hi)
+    return state_db.get_config_int(key, default, minimum=lo, maximum=hi)
+
 
 @app.post("/settings", response_class=HTMLResponse)
 async def save_settings(request: Request):
     form = await request.form()
+    errors = []
     for key in DEFAULT_CONFIG:
         if key in form:
-            state_db.set_config(key, form[key])
+            value, error = _validate_config_value(key, form[key])
+            if error:
+                # Keep the previously stored value rather than writing garbage or
+                # silently resetting the field to its default mid-edit.
+                errors.append(f"{key} {error}")
+                continue
+            state_db.set_config(key, value)
     # Handle checkbox (unchecked = absent from form)
     if "overwrite_existing" not in form:
         state_db.set_config("overwrite_existing", "false")
     if "quality_gate_enabled" not in form:
         state_db.set_config("quality_gate_enabled", "false")
     build_engine()
+    if errors:
+        return HTMLResponse(
+            # Every other key in the submission was written above, so "Not
+            # saved" would be a lie; name only the fields that were rejected.
+            '<span class="text-err text-xs font-mono">Saved, except '
+            f'{escape("; ".join(errors))} (kept previous value)</span>'
+        )
     return HTMLResponse(
         '<span class="text-ok text-xs font-mono" style="animation:fadeUp 0.3s ease-out">Saved</span>'
     )
@@ -544,9 +664,10 @@ async def delete_provider(provider_id: int):
 
 @app.get("/endpoints", response_class=HTMLResponse)
 async def endpoints_status():
-    if not engine or not engine.llm.providers:
+    active = _get_active_engine()
+    if not active or not active.llm.providers:
         return HTMLResponse("<p class='text-txt-3 text-xs'>No providers configured</p>")
-    health = await engine.llm.health_check()
+    health = await active.llm.health_check()
     rows = ""
     for pid, info in health.items():
         dot = "dot-ok" if info["online"] else "dot-err"
@@ -580,23 +701,46 @@ def _task_done_callback(task: asyncio.Task):
         pass
 
 
+def _audit_done_callback(task: asyncio.Task):
+    """Log unhandled exceptions from the background audit task — /audit/status only
+    surfaces them if someone happens to be polling it."""
+    try:
+        exc = task.exception()
+        if exc:
+            logger.error(f"Audit task failed: {exc}")
+    except asyncio.CancelledError:
+        pass
+
+
 async def _scheduler():
-    """Background scheduler: runs a batch every watch_interval_hours."""
+    """Background scheduler: runs a batch every watch_interval_hours.
+
+    Every iteration is guarded: this coroutine has no supervisor, so any exception
+    escaping the loop body used to terminate it for the rest of the process lifetime
+    and stop all scheduled batches with no indication in the UI.
+    """
     while True:
-        hours = int(state_db.get_config("watch_interval_hours", "24"))
-        logger.info(f"Scheduler: next run in {hours}h")
-        await asyncio.sleep(hours * 3600)
-        # Skip if a batch or audit is already running
-        if (_task and not _task.done()) or (_audit_task and not _audit_task.done()):
-            logger.info("Scheduler: skipped — batch or audit already running")
-            continue
-        logger.info("Scheduler: starting scheduled batch")
-        build_engine()
-        _task_ref = asyncio.create_task(engine.run_batch(resume=True))
-        _task_ref.add_done_callback(_task_done_callback)
-        # Update globals so UI tracks it
-        globals()["_task"] = _task_ref
-        globals()["_running_engine"] = engine
+        try:
+            # Bounded below: 0 or a negative interval would turn the sleep into a hot loop.
+            hours = _num_config("watch_interval_hours", int, minimum=1)
+            logger.info(f"Scheduler: next run in {hours}h")
+            await asyncio.sleep(hours * 3600)
+            # Skip if a batch or audit is already running
+            if (_task and not _task.done()) or (_audit_task and not _audit_task.done()):
+                logger.info("Scheduler: skipped — batch or audit already running")
+                continue
+            logger.info("Scheduler: starting scheduled batch")
+            build_engine()
+            _task_ref = asyncio.create_task(engine.run_batch(resume=True))
+            _task_ref.add_done_callback(_task_done_callback)
+            # Update globals so UI tracks it
+            globals()["_task"] = _task_ref
+            globals()["_running_engine"] = engine
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Scheduler iteration failed: {e}", exc_info=True)
+            await asyncio.sleep(60)
 
 
 @app.post("/run/start")
@@ -668,8 +812,9 @@ async def run_status():
             status_dot = {
                 "active": "dot-ok",
                 "backoff": "dot-warn dot-pulse",
+                "exhausted": "dot-err dot-pulse",
                 "disabled": "dot-err",
-            }.get(status, "dot-ok")
+            }.get(status, "dot-warn")
             provider_rows += (
                 f'<div class="flex justify-between items-center text-xs">'
                 f'<span class="text-txt-3 font-mono">'
@@ -724,7 +869,7 @@ async def list_assets(status: str = None, limit: int = 50):
         dur = f'{a.get("duration_ms", 0)}ms' if a.get("duration_ms") else "-"
         score = a.get("quality_score")
         score_html = f'{score:.2f}' if score is not None else "-"
-        score_class = "text-err" if score is not None and score > float(state_db.get_config("repetition_threshold", "0.3")) else "text-txt-3"
+        score_class = "text-err" if score is not None and score > _num_config("repetition_threshold", float) else "text-txt-3"
         ts = (a.get("processed_at") or "")[:16]
         model = escape(a.get("model_used") or "-")
         aid = a["asset_id"]
@@ -859,6 +1004,9 @@ async def preview_playground():
 
         samples = random.sample(items, min(5, len(items)))
         providers = state_db.get_providers(enabled_only=True)
+        # Playground deliberately uses the freshly-built global engine, NOT
+        # _get_active_engine(): it exists to test the CURRENT settings, and the
+        # running batch's pool holds pre-edit provider/prompt config.
         cards = ""
 
         for asset in samples:
@@ -867,8 +1015,10 @@ async def preview_playground():
             exif = detail.get("exifInfo") or {}
 
             people = [p["name"] for p in detail.get("people", []) if p.get("name")]
-            ocr_min = float(state_db.get_config("ocr_min_score", "0.5"))
-            ocr = immich.get_ocr_text(aid, ocr_min)
+            ocr_min = _num_config("ocr_min_score", float)
+            # get_ocr_text does blocking psycopg I/O (up to connect_timeout on a
+            # reconnect) — never run it on the event loop.
+            ocr = await asyncio.to_thread(immich.get_ocr_text, aid, ocr_min)
             nearby = await immich.get_nearby_count(detail)
 
             prompt = engine.prompt.build(
@@ -957,6 +1107,11 @@ async def preview_playground():
 @app.post("/preview/generate/{asset_id}", response_class=HTMLResponse)
 async def preview_generate(asset_id: str, request: Request):
     """Run full LLM pipeline on one asset WITHOUT saving to Immich."""
+    # Must be the global engine, not _get_active_engine(). Two reasons: the
+    # playground tests CURRENT settings (the running pool has pre-edit config),
+    # and LLMPool.generate/generate_with add failing providers to _disabled —
+    # against a running batch a playground experiment could disable a provider
+    # mid-run.
     if not immich or not engine:
         return HTMLResponse('<span class="text-err text-xs">Not initialized</span>')
 
@@ -968,9 +1123,9 @@ async def preview_generate(asset_id: str, request: Request):
 
         detail = await immich.get_asset(asset_id)
         people = [p["name"] for p in detail.get("people", []) if p.get("name")]
-        ocr_min = float(state_db.get_config("ocr_min_score", "0.5"))
+        ocr_min = _num_config("ocr_min_score", float)
         ocr = await asyncio.to_thread(immich.get_ocr_text, asset_id, ocr_min)
-        window = int(state_db.get_config("nearby_window_minutes", "10"))
+        window = _num_config("nearby_window_minutes", int)
         nearby = await immich.get_nearby_count(detail, window)
 
         prompt_text = engine.prompt.build(
@@ -994,7 +1149,7 @@ async def preview_generate(asset_id: str, request: Request):
 
         from engine import compute_repetition_score
         quality_score = compute_repetition_score(description)
-        threshold = float(state_db.get_config("repetition_threshold", "0.3"))
+        threshold = _num_config("repetition_threshold", float)
         score_color = "#f87171" if quality_score > threshold else "#5a5862"
 
         duration = _time.monotonic() - start
@@ -1035,6 +1190,7 @@ async def start_audit():
     build_engine()
     _running_audit_engine = engine
     _audit_task = asyncio.create_task(engine.run_audit())
+    _audit_task.add_done_callback(_audit_done_callback)
     return JSONResponse({"status": "started"})
 
 

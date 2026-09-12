@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -269,10 +270,102 @@ class StateDB:
             logger.info("Migrated schema to v4 (api_key + extra_params columns)")
 
     def get_config(self, key: str, default: str = None) -> Optional[str]:
+        """Read a config value.  An absent row *or* a row holding an empty /
+        whitespace-only value both yield `default`.
+
+        The empty case matters because the settings form persists raw field
+        values: clearing a numeric input in the UI stores "", and callers doing
+        int()/float() on the result would then raise instead of falling back to
+        the default.  Non-empty values are returned verbatim (no strip), since
+        free-text config like prompt_template must not be rewritten here.
+        """
         row = self.conn.execute(
             "SELECT value FROM config WHERE key = ?", (key,)
         ).fetchone()
-        return row["value"] if row else default
+        if row is None:
+            return default
+        value = row["value"]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return default
+        return value
+
+    def get_config_int(self, key: str, default: int,
+                       minimum: int = None, maximum: int = None) -> int:
+        """Config value parsed as int, never raising on malformed input.
+
+        Falls back to `default` when the value is absent, empty or not a valid
+        integer (e.g. "abc", "12h"), and clamps into [minimum, maximum] when
+        those are given.  Use this instead of int(get_config(...)) so a bad
+        persisted value cannot kill the caller.
+        """
+        raw = self.get_config(key, None)
+        if raw is None:
+            value = default
+        else:
+            try:
+                value = int(str(raw).strip())
+            except (TypeError, ValueError):
+                logger.warning(
+                    f"Config {key}={raw!r} is not an integer, using {default}"
+                )
+                value = default
+        if minimum is not None and value < minimum:
+            value = minimum
+        if maximum is not None and value > maximum:
+            value = maximum
+        return value
+
+    def get_config_float(self, key: str, default: float,
+                         minimum: float = None, maximum: float = None) -> float:
+        """Config value parsed as float, never raising on malformed input.
+
+        Same contract as get_config_int.
+        """
+        raw = self.get_config(key, None)
+        if raw is None:
+            value = default
+        else:
+            try:
+                value = float(str(raw).strip())
+            except (TypeError, ValueError):
+                logger.warning(
+                    f"Config {key}={raw!r} is not a number, using {default}"
+                )
+                value = default
+            else:
+                # float() also parses "nan"/"inf"/"1e400". NaN defeats the clamp
+                # below (both comparisons are False for NaN) and silently breaks
+                # callers: a NaN repetition_threshold makes the quality gate stop
+                # rejecting, a NaN ocr_min_score makes the SQL predicate match
+                # nothing. Treat non-finite as malformed.
+                if not math.isfinite(value):
+                    logger.warning(
+                        f"Config {key}={raw!r} is not finite, using {default}"
+                    )
+                    value = default
+        if minimum is not None and value < minimum:
+            value = minimum
+        if maximum is not None and value > maximum:
+            value = maximum
+        return value
+
+    def get_config_bool(self, key: str, default: bool) -> bool:
+        """Config value parsed as bool.
+
+        Accepts the checkbox/JSON spellings that can reach the config table
+        ("true"/"false", "on"/"off", "1"/"0", "yes"/"no", any case); anything
+        else falls back to `default`.
+        """
+        raw = self.get_config(key, None)
+        if raw is None:
+            return default
+        token = str(raw).strip().lower()
+        if token in ("true", "on", "1", "yes"):
+            return True
+        if token in ("false", "off", "0", "no"):
+            return False
+        logger.warning(f"Config {key}={raw!r} is not a boolean, using {default}")
+        return default
 
     def set_config(self, key: str, value: str):
         self.conn.execute(
@@ -895,7 +988,15 @@ class LLMPool:
             ProviderTransientError: connection/timeout/5xx (temporary)
             Other exceptions: propagate normally (asset-level errors)
         """
-        provider = next(p for p in self.providers if p["id"] == provider_id)
+        # Explicit lookup: a bare next() would raise StopIteration for an id the
+        # pool does not know (e.g. a stale UI sending a provider added since the
+        # page loaded), which inside a coroutine surfaces as an opaque
+        # "coroutine raised StopIteration" instead of a usable message.
+        provider = next(
+            (p for p in self.providers if p["id"] == provider_id), None
+        )
+        if provider is None:
+            raise ValueError(f"Provider #{provider_id} is not in the pool")
         try:
             async with self._semaphores[provider_id]:
                 text = await self._call(provider, prompt, image_b64)
@@ -1207,7 +1308,7 @@ class ProcessingEngine:
             detail = await self.immich.get_asset(asset_id)
 
             # Named people only
-            max_people = int(self.db.get_config("max_people", "8"))
+            max_people = self.db.get_config_int("max_people", 8, minimum=0)
             people_names = []
             for p in detail.get("people", []):
                 name = (p.get("name") or "").strip()
@@ -1217,13 +1318,14 @@ class ProcessingEngine:
                         break
 
             # OCR text (sync DB call — run in thread to avoid blocking)
-            ocr_min = float(self.db.get_config("ocr_min_score", "0.5"))
+            ocr_min = self.db.get_config_float("ocr_min_score", 0.5,
+                                               minimum=0.0, maximum=1.0)
             ocr_text = await asyncio.to_thread(
                 self.immich.get_ocr_text, asset_id, ocr_min,
             )
 
             # Nearby count
-            window = int(self.db.get_config("nearby_window_minutes", "10"))
+            window = self.db.get_config_int("nearby_window_minutes", 10, minimum=0)
             nearby = await self.immich.get_nearby_count(detail, window)
 
             # Build prompt
@@ -1270,12 +1372,13 @@ class ProcessingEngine:
 
             # Quality gate
             quality_score = compute_repetition_score(description)
-            gate_enabled = self.db.get_config("quality_gate_enabled", "true") == "true"
+            gate_enabled = self.db.get_config_bool("quality_gate_enabled", True)
 
             if gate_enabled:
-                threshold = float(self.db.get_config("repetition_threshold", "0.3"))
-                min_words = int(self.db.get_config("min_words", "10"))
-                max_words = int(self.db.get_config("max_words", "300"))
+                threshold = self.db.get_config_float("repetition_threshold", 0.3,
+                                                     minimum=0.0, maximum=1.0)
+                min_words = self.db.get_config_int("min_words", 10, minimum=0)
+                max_words = self.db.get_config_int("max_words", 300, minimum=0)
                 word_count = len(description.split())
                 reject_reason = None
 
@@ -1529,16 +1632,43 @@ class ProcessingEngine:
                         ps = self.progress.provider_stats[worker_provider_id]
                         ps["rate"] = ((ps["done"] + ps["failed"]) / elapsed) * 60
 
+            # Live worker count per provider.  Incremented at spawn time (not
+            # when the coroutine first gets scheduled) so the supervisor can
+            # never double-spawn for a provider whose workers are still alive —
+            # a worker can sit inside process_asset() for up to the provider
+            # timeout after its status has already flipped.
+            live_workers: dict[int, int] = {}
+
+            # Track active worker task set for supervisor to extend
+            active_workers: set[asyncio.Task] = set()
+
+            def spawn_workers(provider_id: int, target: int) -> int:
+                """Top a provider up to `target` live workers.
+
+                Idempotent: spawns only the deficit, so calling it on every
+                30s supervisor cycle cannot pile up workers.  Returns how many
+                were spawned.
+                """
+                deficit = target - live_workers.get(provider_id, 0)
+                if deficit <= 0:
+                    return 0
+
+                async def tracked():
+                    try:
+                        await worker(provider_id)
+                    finally:
+                        live_workers[provider_id] = live_workers.get(provider_id, 1) - 1
+
+                for _ in range(deficit):
+                    live_workers[provider_id] = live_workers.get(provider_id, 0) + 1
+                    active_workers.add(asyncio.create_task(tracked()))
+                return deficit
+
             # Spawn N workers per provider (N = concurrency setting)
-            worker_tasks = []
             for p in self.llm.providers:
                 if p["id"] in self.llm._disabled:
                     continue
-                for _ in range(p.get("concurrency", 4)):
-                    worker_tasks.append(asyncio.create_task(worker(p["id"])))
-
-            # Track active worker task set for supervisor to extend
-            active_workers: set[asyncio.Task] = set(worker_tasks)
+                spawn_workers(p["id"], p.get("concurrency", 4))
 
             async def supervisor():
                 """Periodically check for provider changes and manage workers."""
@@ -1599,10 +1729,7 @@ class ProcessingEngine:
                                     "model": p["model"], "url": p["url"],
                                     "status": "active",
                                 }
-                            concurrency = p.get("concurrency", 4)
-                            for _ in range(concurrency):
-                                t = asyncio.create_task(worker(pid))
-                                active_workers.add(t)
+                            spawn_workers(pid, p.get("concurrency", 4))
 
                         # Brand new provider
                         elif pid not in known_provider_ids:
@@ -1617,10 +1744,45 @@ class ProcessingEngine:
                                 "model": p["model"], "url": p["url"],
                                 "status": "active",
                             }
-                            concurrency = p.get("concurrency", 4)
-                            for _ in range(concurrency):
-                                t = asyncio.create_task(worker(pid))
-                                active_workers.add(t)
+                            spawn_workers(pid, p.get("concurrency", 4))
+
+                        # Exhausted: this provider's workers gave up after
+                        # MAX_BACKOFF_ROUNDS of connection errors and exited.
+                        # It was never added to _disabled, so nothing would
+                        # ever restart it.  (_disabled is not purely a
+                        # user-intent channel — LLMPool also auto-adds on
+                        # permanent errors like model-not-found and 401/403 —
+                        # but a user-disabled provider is filtered out above by
+                        # `if not p.get("enabled")`.)  Retry it once it
+                        # answers a health check again — one cheap GET /models
+                        # per cycle, only while work is still queued, and only
+                        # once its previous workers are all gone.
+                        elif (
+                            not live_workers.get(pid)
+                            and self.progress.provider_stats.get(pid, {}).get("status")
+                            == "exhausted"
+                            and not queue.empty()
+                        ):
+                            # Refresh the pool entry BEFORE probing. The probe
+                            # builds its URL and auth headers from
+                            # self.llm.providers, so checking first would keep
+                            # hitting the stale endpoint forever — meaning the
+                            # obvious operator fix during an outage (correcting a
+                            # wrong URL in Settings) could never unblock recovery.
+                            # Refreshing unconditionally is safe: the entry only
+                            # feeds per-request url/model/key lookups, and if the
+                            # probe still fails nothing is spawned.
+                            for i, existing in enumerate(self.llm.providers):
+                                if existing["id"] == pid:
+                                    self.llm.providers[i] = p
+                                    break
+                            if await self.llm.check_provider_health(pid):
+                                logger.info(
+                                    f"Supervisor: provider #{pid} reachable again "
+                                    f"after exhausting backoff, respawning workers"
+                                )
+                                self.progress.provider_stats[pid]["status"] = "active"
+                                spawn_workers(pid, p.get("concurrency", 4))
 
                     # Update message if all non-disabled workers are in backoff
                     active_statuses = [
@@ -1717,9 +1879,10 @@ class ProcessingEngine:
 
     async def run_audit(self) -> dict:
         """Audit existing descriptions: fetch from Immich, score, fail bad ones."""
-        threshold = float(self.db.get_config("repetition_threshold", "0.3"))
-        min_words = int(self.db.get_config("min_words", "10"))
-        max_words = int(self.db.get_config("max_words", "300"))
+        threshold = self.db.get_config_float("repetition_threshold", 0.3,
+                                             minimum=0.0, maximum=1.0)
+        min_words = self.db.get_config_int("min_words", 10, minimum=0)
+        max_words = self.db.get_config_int("max_words", 300, minimum=0)
         unscored = self.db.get_unscored_done_ids()
 
         if not unscored:
