@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -567,17 +568,75 @@ class ImmichClient:
             timeout=httpx.Timeout(30.0, read=60.0),
         )
         self._db_conn = None
+        self._db_lock = threading.Lock()
+        self._db_fail_logged = False
+        self._db_closed = False
+        self._db_next_try = 0.0
 
     def _get_db(self):
-        """Lazy single postgres connection for OCR queries."""
-        if self._db_conn is None and self.db_url:
-            try:
-                import psycopg
-                self._db_conn = psycopg.connect(self.db_url)
-                logger.info("Connected to Immich postgres for OCR queries")
-            except Exception as e:
-                logger.warning(f"Postgres connection failed (OCR disabled): {e}")
-        return self._db_conn
+        """Lazy single postgres connection for OCR queries.
+
+        autocommit=True is load-bearing, not cosmetic: psycopg3 defaults to
+        autocommit=False, so the first SELECT here opens an implicit transaction
+        that is never committed and keeps an ACCESS SHARE lock on asset_ocr for
+        the whole process lifetime. That lock blocks Immich's own migrations
+        (ALTER TABLE asset_ocr needs ACCESS EXCLUSIVE) and took immich_server
+        down for 43h on 2026-09-10. Do not "tidy" this back into a transaction.
+        """
+        with self._db_lock:
+            if self._db_closed:
+                return None
+            # Never hand out a connection that postgres already dropped.
+            if self._db_conn is not None and self._db_conn.closed:
+                self._db_conn = None
+            if self._db_conn is None and self.db_url:
+                # Back off after a failure. This lock is held across the
+                # blocking connect(), so retrying once per asset against a
+                # down database would queue every OCR caller behind a 5s
+                # connect attempt instead of failing fast.
+                if time.monotonic() < self._db_next_try:
+                    return None
+                try:
+                    import psycopg
+                    self._db_conn = psycopg.connect(
+                        self.db_url,
+                        autocommit=True,
+                        connect_timeout=5,
+                        # Enforced server-side on purpose. Setting
+                        # conn.read_only = True is a no-op under autocommit,
+                        # because psycopg only applies it to the BEGIN it
+                        # emits itself and autocommit emits none.
+                        options="-c default_transaction_read_only=on",
+                    )
+                    self._db_fail_logged = False
+                    self._db_next_try = 0.0
+                    logger.info("Connected to Immich postgres for OCR queries")
+                except Exception as e:
+                    self._db_next_try = time.monotonic() + 30
+                    if not self._db_fail_logged:
+                        self._db_fail_logged = True
+                        logger.warning(
+                            f"Postgres connection failed, OCR disabled for 30s: {e}"
+                        )
+                    else:
+                        logger.debug(f"Postgres connection failed: {e}")
+            return self._db_conn
+
+    def _forget_db(self, conn):
+        """Evict a broken connection so the next call reconnects.
+
+        Deliberately does NOT call conn.close(). psycopg's close() runs
+        PQfinish without taking the connection's own lock, while another
+        worker may still be inside cur.execute() on this same handle
+        (get_ocr_text runs under asyncio.to_thread from several workers), so
+        closing here can free the libpq connection out from under that thread.
+        Dropping our reference is enough: the handle closes once no thread
+        holds it. Identity-scoped so a healthy connection that another thread
+        reconnected in the meantime is never evicted.
+        """
+        with self._db_lock:
+            if self._db_conn is conn:
+                self._db_conn = None
 
     async def get_all_image_assets(self, since: str = None) -> list[dict]:
         """Paginate through all image assets."""
@@ -680,18 +739,43 @@ class ImmichClient:
                 (asset_id, min_score),
             )
             row = cur.fetchone()
+            # Query worked: no row simply means this asset has no OCR text.
+            if self._db_fail_logged:
+                with self._db_lock:
+                    self._db_fail_logged = False
             if row and row[0]:
                 text = sanitize(row[0].strip())
                 return text[:500] if text else None
             return None
         except Exception as e:
-            logger.debug(f"OCR query failed for {asset_id}: {e}")
+            # The call itself failed (dead socket, postgres restart, aborted
+            # implicit block). Discard the connection instead of reusing a
+            # broken one forever; the next call reconnects once. OCR is an
+            # optional enrichment, so this stays non-fatal.
+            self._forget_db(conn)
+            with self._db_lock:
+                first_failure = not self._db_fail_logged
+                self._db_fail_logged = True
+            if first_failure:
+                logger.warning(
+                    f"OCR query failed for {asset_id}, dropped postgres connection: {e}"
+                )
+            else:
+                logger.debug(f"OCR query failed for {asset_id}: {e}")
             return None
 
     async def close(self):
         await self.client.aclose()
-        if self._db_conn:
-            self._db_conn.close()
+        # Terminal: an in-flight to_thread(get_ocr_text) landing after
+        # shutdown must not open a fresh connection nothing will ever close.
+        with self._db_lock:
+            self._db_closed = True
+            conn, self._db_conn = self._db_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as e:
+                logger.debug(f"Closing OCR connection failed: {e}")
 
 
 # --- LLMPool ---

@@ -86,10 +86,20 @@ Add this to your existing Immich docker-compose or run standalone on the same Do
 |----------|----------|---------|-------------|
 | `IMMICH_API_URL` | Yes | `http://immich-server:2283/api` | Immich API endpoint |
 | `IMMICH_API_KEY` | Yes | — | Immich API key (create in Immich Admin → API Keys) |
-| `DB_URL` | No | — | Immich PostgreSQL URL (enables OCR text enrichment) |
+| `DB_URL` | No | — | Immich PostgreSQL URL, read-only (enables OCR text enrichment) |
 | `DATA_DIR` | No | `/app/data` | SQLite state database location |
 | `PORT` | No | `8095` | Web UI port |
 | `TZ` | No | `UTC` | Timezone for date formatting |
+
+#### A note on `DB_URL`
+
+When `DB_URL` is set, the app reads OCR text straight from Immich's `asset_ocr` table over one
+long-lived **autocommit, read-only** connection. Autocommit is deliberate:
+a connection parked inside an open transaction holds a shared lock on `asset_ocr`, which is enough to
+block Immich's own schema migrations and stall an Immich upgrade indefinitely. A read-only role and an
+`idle_in_transaction_session_timeout` on the server are both sensible precautions. Leave `DB_URL` unset
+if you would rather not point a second client at Immich's database — everything except OCR enrichment
+works without it.
 
 ### First Run
 
