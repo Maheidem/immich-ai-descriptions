@@ -5,3 +5,5 @@ jinja2
 psycopg[binary]
 python-multipart
 cryptography
+# Limit (2026-12-04): opentelemetry-api 1.46.0 breaks fastapi 0.142.0 to 0.165.1 (HTTP 500 on each request). Remove after a fastapi fix. https://github.com/fastapi/fastapi/discussions/16870
+opentelemetry-api<1.46
