@@ -286,7 +286,7 @@
             <h1 class="font-display text-2xl font-bold tracking-tight text-txt">
                 <span class="text-warm">Immich</span> AI Hub
             </h1>
-            <p class="text-txt-3 text-xs mt-1 font-mono tracking-wider">SMART SEARCH · VLM OCR · PHOTO DESCRIPTIONS</p>
+            <p class="text-txt-3 text-xs mt-1 font-mono tracking-wider">SMART SEARCH · VLM OCR · PHOTO DESCRIPTIONS · TIKTOK CLEANER</p>
         </div>
         <div class="flex items-center gap-2">
             <div class="dot dot-ok dot-pulse"></div>
@@ -298,6 +298,7 @@
     <div class="flex gap-8 mb-8 border-b border-edge fade-up delay-1">
         <button class="tab-btn active" onclick="showTab('overview', this)">Overview</button>
         <button class="tab-btn" onclick="showTab('descriptions', this)">Descriptions</button>
+        <button class="tab-btn" onclick="showTab('cleaner', this)">Cleaner</button>
         <button class="tab-btn" onclick="showTab('playground', this)">Playground</button>
         <button class="tab-btn" onclick="showTab('settings', this)">Settings</button>
     </div>
@@ -317,7 +318,7 @@
             <div class="flex flex-wrap gap-2">
                 <button hx-post="/run/start" hx-swap="none" class="btn btn-primary btn-sm">Process New Photos</button>
                 <button hx-post="/run/stop" hx-swap="none" class="btn btn-ghost btn-sm">Stop</button>
-                <button type="button" onclick="document.querySelectorAll('.tab-btn')[2].click()" class="btn btn-ghost btn-sm">Open Playground →</button>
+                <button type="button" onclick="document.querySelectorAll('.tab-btn')[3].click()" class="btn btn-ghost btn-sm">Open Playground →</button>
             </div>
         </div>
 
@@ -414,6 +415,13 @@
                 <span class="text-xs text-txt-3 font-mono">Click a filter to load assets...</span>
             </div>
             <div id="asset-detail"></div>
+        </div>
+    </div>
+
+    <!-- ==================== CLEANER ==================== -->
+    <div id="tab-cleaner" class="tab-content hidden">
+        <div id="cleaner-panel" hx-get="/cleaner/panel" hx-trigger="load, every 5s" hx-swap="innerHTML">
+            <div class="glass p-6 text-xs text-txt-3 font-mono">Loading TikTok Cleaner...</div>
         </div>
     </div>
 
@@ -540,6 +548,29 @@
                     <input name="overwrite_existing" type="checkbox" value="true" {% if config.overwrite_existing == 'true' %}checked{% endif %}>
                     Overwrite existing descriptions in Immich
                 </label>
+            </div>
+
+            <!-- Section 2.5: TikTok Cleaner -->
+            <div class="glass p-6 space-y-4">
+                <h3 class="font-display text-sm font-semibold text-txt">TikTok Video Cleaner</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">
+                        <input name="cleaner_enabled" type="checkbox" value="true" {% if cleaner_cfg.cleaner_enabled != 'false' %}checked{% endif %}>
+                        Run daily scan with scheduled batch (03:00)
+                    </label>
+                    <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">
+                        <input name="cleaner_auto_archive" type="checkbox" value="true" {% if cleaner_cfg.cleaner_auto_archive == 'true' %}checked{% endif %}>
+                        Auto-Archive confirmed TikToks (unchecked = Dry-Run review queue)
+                    </label>
+                    <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">
+                        <input name="cleaner_use_vlm" type="checkbox" value="true" {% if cleaner_cfg.cleaner_use_vlm != 'false' %}checked{% endif %}>
+                        Confirm ambiguous 32-char hex videos with VLM thumbnail check
+                    </label>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1">Cleaner VLM Model (oMLX)</label>
+                        <input name="cleaner_vlm_model" type="text" value="{{ cleaner_cfg.cleaner_vlm_model or 'main' }}" class="input-field font-mono text-xs">
+                    </div>
+                </div>
             </div>
 
             <!-- Section 3: Advanced (Collapsed by default) -->

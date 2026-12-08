@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from datetime import datetime
 from ml_gateway import DEFAULT_ML_CONFIG, MLGateway
 from scheduler import compute_schedule
+from tiktok_cleaner import DEFAULT_CLEANER_CONFIG, TikTokCleaner
 from engine import (
     DEFAULT_CONFIG,
     ImmichClient,
@@ -49,6 +50,8 @@ PORT = int(os.environ.get("PORT", "8095"))
 state_db: StateDB = None
 immich: ImmichClient = None
 ml_gateway: MLGateway = None
+cleaner: TikTokCleaner = None
+_cleaner_task: asyncio.Task = None
 engine: ProcessingEngine = None
 _running_engine: ProcessingEngine = None  # preserve reference during active run
 _task: asyncio.Task = None
@@ -115,7 +118,7 @@ def _migrate_old_config():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global state_db, immich, ml_gateway
+    global state_db, immich, ml_gateway, cleaner
     db_path = os.path.join(DATA_DIR, "state.db")
     state_db = StateDB(db_path)
 
@@ -126,6 +129,7 @@ async def lifespan(app: FastAPI):
 
     immich = ImmichClient(IMMICH_API_URL, IMMICH_API_KEY, db_url=DB_URL or None)
     ml_gateway = MLGateway(state_db=state_db)
+    cleaner = TikTokCleaner(state_db=state_db, immich=immich, ml_gateway=ml_gateway)
     build_engine()
 
     logger.info(f"Started — Immich: {IMMICH_API_URL}, Data: {DATA_DIR}")
@@ -147,6 +151,8 @@ async def lifespan(app: FastAPI):
         if audit_engine:
             audit_engine._stop_event.set()
         await asyncio.sleep(1)
+    if cleaner:
+        await cleaner.close()
     if ml_gateway:
         await ml_gateway.close()
     if immich:
@@ -175,9 +181,13 @@ async def dashboard(request: Request):
 
     ml_stats = ml_gateway.get_stats() if ml_gateway else {}
     sched = _get_schedule_info()
+    cleaner_cfg = {k: state_db.get_config(k, v) if state_db else v for k, v in DEFAULT_CLEANER_CONFIG.items()}
+    cleaner_counts = cleaner.get_counts() if cleaner else {"pending": 0, "archived": 0, "dismissed": 0}
     return templates.TemplateResponse(request, "index.html", {
         "ml": ml_stats,
         "sched": sched,
+        "cleaner_cfg": cleaner_cfg,
+        "cleaner_counts": cleaner_counts,
         "config": config,
         "stats": stats,
         "runs": runs,
@@ -767,6 +777,9 @@ async def _scheduler():
                     _task_ref.add_done_callback(_task_done_callback)
                     globals()["_task"] = _task_ref
                     globals()["_running_engine"] = engine
+                    if cleaner and state_db.get_config("cleaner_enabled", "true").lower() == "true":
+                        if not (_cleaner_task and not _cleaner_task.done()):
+                            globals()["_cleaner_task"] = asyncio.create_task(cleaner.run_scan())
                     # Wait a bit so last_run_timestamp advances before next check
                     await asyncio.sleep(120)
                     continue
@@ -1515,6 +1528,11 @@ async def save_unified_settings(request: Request):
     if "ml_upstream_url" in form and str(form["ml_upstream_url"]).strip():
         state_db.set_config("ml_upstream_url", str(form["ml_upstream_url"]).strip())
 
+    state_db.set_config("cleaner_enabled", "true" if "cleaner_enabled" in form else "false")
+    state_db.set_config("cleaner_auto_archive", "true" if "cleaner_auto_archive" in form else "false")
+    state_db.set_config("cleaner_use_vlm", "true" if "cleaner_use_vlm" in form else "false")
+    if "cleaner_vlm_model" in form and str(form["cleaner_vlm_model"]).strip():
+        state_db.set_config("cleaner_vlm_model", str(form["cleaner_vlm_model"]).strip())
     build_engine()
     ml_gateway.resolve_settings()
 
@@ -1660,6 +1678,110 @@ async def playground_ocr(request: Request):
         )
     except Exception as e:
         return HTMLResponse(f'<div class="text-err text-xs font-mono">Error: {escape(str(e))}</div>')
+
+# --- TikTok Cleaner Routes ---
+
+
+@app.get("/cleaner/panel", response_class=HTMLResponse)
+async def cleaner_panel():
+    counts = cleaner.get_counts()
+    pending = cleaner.get_items(status="pending", limit=40)
+    auto = state_db.get_config("cleaner_auto_archive", "false").lower() == "true"
+    mode_badge = (
+        '<span class="text-warm font-mono text-xs">Auto-Archive ON</span>'
+        if auto
+        else '<span class="text-ok font-mono text-xs">Dry-Run (Review Queue)</span>'
+    )
+    running = cleaner.progress.running
+    status_line = (
+        f'<span class="text-warm font-mono text-xs">{escape(cleaner.progress.message)}</span>'
+        if running
+        else f'<span class="text-txt-3 font-mono text-xs">{escape(cleaner.progress.message)}</span>'
+    )
+
+    cards = []
+    for item in pending:
+        aid = escape(item["asset_id"])
+        fname = escape((item["filename"] or aid[:12])[:40])
+        dt = escape((item["file_created_at"] or "")[:10])
+        mreason = escape(item["match_reason"] or "")
+        vreason = escape(item["vlm_reason"] or "")
+        cards.append(
+            '<div class="bg-base-deep rounded-lg p-3 border border-edge flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">'
+            '<div class="flex items-center gap-3 min-w-0">'
+            f'<img src="/assets/{aid}/thumbnail" class="w-16 h-16 object-cover rounded border border-edge shrink-0" loading="lazy">'
+            '<div class="text-xs space-y-1 min-w-0">'
+            f'<div class="font-mono text-txt truncate">{fname} <span class="text-txt-3">· {dt}</span></div>'
+            f'<div class="text-txt-3">{mreason}</div>'
+            f'<div class="text-warm">{vreason}</div>'
+            '</div></div>'
+            '<div class="flex gap-2 shrink-0">'
+            f'<button hx-post="/cleaner/archive/{aid}" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Archive</button>'
+            f'<button hx-post="/cleaner/dismiss/{aid}" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-ghost btn-sm">Not TikTok</button>'
+            '</div></div>'
+        )
+
+    list_html = (
+        f'<div class="space-y-3">{"".join(cards)}</div>'
+        if cards
+        else '<p class="text-xs text-txt-3 font-mono">No pending TikTok candidates. Click "Scan Now" to check your library.</p>'
+    )
+    archive_all_btn = (
+        f'<button hx-post="/cleaner/archive-all" hx-target="#cleaner-panel" hx-swap="innerHTML" '
+        f'hx-confirm="Archive all {counts["pending"]} pending TikTok video(s) in Immich?" '
+        f'class="btn btn-ghost btn-sm text-warm">Archive All ({counts["pending"]})</button>'
+        if counts["pending"] > 0
+        else ""
+    )
+
+    return HTMLResponse(
+        '<div class="space-y-5">'
+        '<div class="glass p-5 flex flex-wrap items-center justify-between gap-4">'
+        '<div class="space-y-1">'
+        f'<div class="flex items-center gap-3"><h2 class="font-display text-base font-semibold text-txt">TikTok Video Cleaner</h2>{mode_badge}</div>'
+        f'<div>{status_line}</div>'
+        '<div class="text-xs font-mono text-txt-3 flex gap-4 pt-1">'
+        f'<span>Pending: <b class="text-warm">{counts["pending"]}</b></span>'
+        f'<span>Archived: <b class="text-ok">{counts["archived"]}</b></span>'
+        f'<span>Dismissed: <b class="text-txt-2">{counts["dismissed"]}</b></span>'
+        '</div></div>'
+        '<div class="flex flex-wrap gap-2">'
+        '<button hx-post="/cleaner/scan" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Scan Now</button>'
+        f'{archive_all_btn}'
+        '</div></div>'
+        f'<div class="glass p-5 space-y-3"><h3 class="font-display text-sm font-semibold text-txt">Review Queue</h3>{list_html}</div>'
+        '</div>'
+    )
+
+
+@app.post("/cleaner/scan", response_class=HTMLResponse)
+async def cleaner_start_scan():
+    global _cleaner_task
+    if not (_cleaner_task and not _cleaner_task.done()):
+        _cleaner_task = asyncio.create_task(cleaner.run_scan())
+        await asyncio.sleep(0.2)
+    return await cleaner_panel()
+
+
+@app.post("/cleaner/archive/{asset_id}", response_class=HTMLResponse)
+async def cleaner_archive_one(asset_id: str):
+    await cleaner.archive_assets([asset_id])
+    return await cleaner_panel()
+
+
+@app.post("/cleaner/dismiss/{asset_id}", response_class=HTMLResponse)
+async def cleaner_dismiss_one(asset_id: str):
+    cleaner.dismiss_asset(asset_id)
+    return await cleaner_panel()
+
+
+@app.post("/cleaner/archive-all", response_class=HTMLResponse)
+async def cleaner_archive_all():
+    ids = [i["asset_id"] for i in cleaner.get_items(status="pending", limit=500)]
+    if ids:
+        await cleaner.archive_assets(ids)
+    return await cleaner_panel()
+
 
 if __name__ == "__main__":
     import uvicorn
