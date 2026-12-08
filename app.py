@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from ml_gateway import DEFAULT_ML_CONFIG, MLGateway
 from engine import (
     DEFAULT_CONFIG,
     ImmichClient,
@@ -45,6 +46,7 @@ PORT = int(os.environ.get("PORT", "8095"))
 # Globals
 state_db: StateDB = None
 immich: ImmichClient = None
+ml_gateway: MLGateway = None
 engine: ProcessingEngine = None
 _running_engine: ProcessingEngine = None  # preserve reference during active run
 _task: asyncio.Task = None
@@ -111,7 +113,7 @@ def _migrate_old_config():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global state_db, immich
+    global state_db, immich, ml_gateway
     db_path = os.path.join(DATA_DIR, "state.db")
     state_db = StateDB(db_path)
 
@@ -121,6 +123,7 @@ async def lifespan(app: FastAPI):
     _migrate_old_config()
 
     immich = ImmichClient(IMMICH_API_URL, IMMICH_API_KEY, db_url=DB_URL or None)
+    ml_gateway = MLGateway(state_db=state_db)
     build_engine()
 
     logger.info(f"Started — Immich: {IMMICH_API_URL}, Data: {DATA_DIR}")
@@ -142,6 +145,8 @@ async def lifespan(app: FastAPI):
         if audit_engine:
             audit_engine._stop_event.set()
         await asyncio.sleep(1)
+    if ml_gateway:
+        await ml_gateway.close()
     if immich:
         await immich.close()
     if engine and engine.llm:
@@ -1218,6 +1223,319 @@ async def audit_status():
             )
     return HTMLResponse("")
 
+
+
+# --- Immich ML Gateway (/ping, /predict, dashboard status & settings) ---
+
+
+@app.get("/ping", response_class=PlainTextResponse)
+async def ml_ping():
+    return PlainTextResponse("pong")
+
+
+@app.post("/predict")
+async def ml_predict(
+    entries: str = Form(...),
+    image: Optional[UploadFile] = File(default=None),
+    text: Optional[str] = Form(default=None),
+):
+    image_bytes = await image.read() if image is not None else None
+    result = await ml_gateway.predict(entries_raw=entries, image_bytes=image_bytes, text=text)
+    return JSONResponse(result)
+
+
+@app.get("/ml-gateway/stats")
+async def ml_gateway_stats():
+    return JSONResponse(ml_gateway.get_stats())
+
+
+@app.get("/ml-gateway/summary", response_class=HTMLResponse)
+async def ml_gateway_summary():
+    """Compact live strip for the main Dashboard tab (auto-refreshes every 5s)."""
+    stats = ml_gateway.get_stats()
+    tasks = stats["tasks"]
+    cv = tasks["clip_visual"]
+    ct = tasks["clip_textual"]
+    ocr = tasks["ocr"]
+    ocr_vlm = tasks["ocr_vlm"]
+    faces = tasks["facial_recognition"]
+
+    clip_badge = (
+        f'<span class="text-ok font-mono">{escape(stats["embed_model"])}</span>'
+        if stats["clip_mode"] == "omlx"
+        else '<span class="text-txt-3 font-mono">passthrough</span>'
+    )
+    ocr_badge = (
+        f'<span class="text-warm font-mono">vlm_gated ({escape(stats["ocr_vlm_model"])})</span>'
+        if stats["ocr_mode"] == "vlm_gated"
+        else '<span class="text-txt-3 font-mono">passthrough</span>'
+    )
+    cv_ms = f'{cv["avg_ms"]}ms' if cv["avg_ms"] is not None else "—"
+    ct_ms = f'{ct["avg_ms"]}ms' if ct["avg_ms"] is not None else "—"
+    total_err = sum(t["errors"] for t in tasks.values())
+    err_html = (
+        f'<span class="text-err font-mono">{total_err} err</span>'
+        if total_err
+        else '<span class="text-ok font-mono">0 err</span>'
+    )
+    return HTMLResponse(
+        '<div class="flex flex-wrap items-center justify-between gap-3 text-xs">'
+        '<div class="flex items-center gap-2">'
+        '<span class="dot dot-ok dot-pulse"></span>'
+        '<span class="font-display font-semibold text-txt">ML Gateway</span>'
+        f'<span class="text-txt-3">CLIP:</span> {clip_badge}'
+        f'<span class="text-txt-3">· OCR:</span> {ocr_badge}'
+        '</div>'
+        '<div class="flex flex-wrap items-center gap-4 font-mono text-txt-2">'
+        f'<span>Embed: <b class="text-txt">{cv["count"]}</b> ({cv_ms})</span>'
+        f'<span>Search: <b class="text-txt">{ct["count"]}</b> ({ct_ms})</span>'
+        f'<span>OCR: <b class="text-txt">{ocr["count"]}</b> (VLM {ocr_vlm["count"]})</span>'
+        f'<span>Faces: <b class="text-txt">{faces["count"]}</b></span>'
+        f'{err_html}'
+        '</div></div>'
+    )
+
+
+@app.get("/ml-gateway/metrics", response_class=HTMLResponse)
+async def ml_gateway_metrics():
+    """Live metrics table partial for the ML Gateway tab (auto-refreshes every 5s)."""
+    stats = ml_gateway.get_stats()
+    tasks = stats["tasks"]
+    rows = []
+    for key, label in [
+        ("clip_visual", "CLIP Visual (Image Embed)"),
+        ("clip_textual", "CLIP Textual (Search Query)"),
+        ("facial_recognition", "Facial Recognition (Pass-through)"),
+        ("ocr", "OCR (Total)"),
+        ("ocr_gate_skipped", "OCR Gate Skipped (No Text)"),
+        ("ocr_vlm", "OCR VLM (oMLX)"),
+    ]:
+        t = tasks[key]
+        avg = f'{t["avg_ms"]} ms' if t["avg_ms"] is not None else "—"
+        last = f'{t["last_ms"]} ms' if t["last_ms"] is not None else "—"
+        err = f'<span class="text-err">{t["errors"]}</span>' if t["errors"] else '<span class="text-ok">0</span>'
+        last_err = (
+            f'<span class="text-err text-xs font-mono" title="{escape(t["last_error"])}">{escape(t["last_error"][:55])}</span>'
+            if t["last_error"]
+            else '<span class="text-txt-3">—</span>'
+        )
+        rows.append(
+            f'<tr><td class="text-txt-2">{label}</td>'
+            f'<td class="font-mono text-txt">{t["count"]}</td>'
+            f'<td class="font-mono">{avg}</td>'
+            f'<td class="font-mono">{last}</td>'
+            f'<td class="font-mono">{err}</td>'
+            f'<td>{last_err}</td></tr>'
+        )
+    key_badge = (
+        '<span class="text-ok">API key resolved</span>'
+        if stats["has_api_key"]
+        else '<span class="text-warn">No API key</span>'
+    )
+    return HTMLResponse(
+        '<div class="space-y-3">'
+        '<div class="flex flex-wrap items-center justify-between gap-2">'
+        '<p class="text-xs text-txt-3">'
+        f'oMLX: <span class="font-mono text-txt-2">{escape(stats["embed_url"])}</span> '
+        f'· Embed: <span class="font-mono text-txt-2">{escape(stats["embed_model"])}</span> '
+        f'· OCR VLM: <span class="font-mono text-txt-2">{escape(stats["ocr_vlm_model"])}</span> · {key_badge}'
+        '</p>'
+        '<span class="text-xs font-mono text-txt-3">auto-refresh 5s</span>'
+        '</div>'
+        '<table class="data-table">'
+        '<thead><tr><th>Task</th><th>Requests</th><th>Avg</th><th>Last</th><th>Errors</th><th>Last Error</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+    )
+
+
+@app.get("/ml-gateway/panel", response_class=HTMLResponse)
+async def ml_gateway_panel():
+    """Settings form partial for the ML Gateway tab."""
+    stats = ml_gateway.get_stats()
+    clip_omlx_sel = "selected" if stats["clip_mode"] == "omlx" else ""
+    clip_pass_sel = "selected" if stats["clip_mode"] == "passthrough" else ""
+    ocr_pass_sel = "selected" if stats["ocr_mode"] == "passthrough" else ""
+    ocr_vlm_sel = "selected" if stats["ocr_mode"] == "vlm_gated" else ""
+    fb_checked = "checked" if stats["ocr_vlm_fallback"] else ""
+    return HTMLResponse(
+        '<form hx-post="/ml-gateway/settings" hx-target="#ml-gateway-save-result" hx-swap="innerHTML" '
+        'hx-trigger="change delay:500ms" class="grid grid-cols-1 sm:grid-cols-2 gap-4">'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">Smart Search (CLIP) Mode</label>'
+        '<select name="ml_clip_mode" class="input-field">'
+        f'<option value="omlx" {clip_omlx_sel}>oMLX Multimodal (embeddinggemma-2)</option>'
+        f'<option value="passthrough" {clip_pass_sel}>Pass-through (immich_machine_learning)</option>'
+        '</select></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">oMLX Embedding Model</label>'
+        f'<input name="ml_embed_model" type="text" value="{escape(stats["embed_model"])}" class="input-field font-mono text-xs"></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">Query Prefix (empty = raw query)</label>'
+        f'<input name="ml_embed_query_prefix" type="text" value="{escape(stats["embed_query_prefix"])}" class="input-field font-mono text-xs"></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">Visual Batch Concurrency (1-8)</label>'
+        f'<input name="ml_embed_concurrency" type="number" min="1" max="8" value="{stats["embed_concurrency"]}" class="input-field"></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">OCR Mode</label>'
+        '<select name="ml_ocr_mode" class="input-field">'
+        f'<option value="passthrough" {ocr_pass_sel}>Pass-through (local PP-OCRv5)</option>'
+        f'<option value="vlm_gated" {ocr_vlm_sel}>Gated VLM OCR (PP-OCRv5 gate → oMLX VLM)</option>'
+        '</select></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">OCR VLM Model (oMLX)</label>'
+        f'<input name="ml_ocr_vlm_model" type="text" value="{escape(stats["ocr_vlm_model"])}" class="input-field font-mono text-xs"></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">OCR VLM Concurrency (1-4)</label>'
+        f'<input name="ml_ocr_vlm_concurrency" type="number" min="1" max="4" value="{stats["ocr_vlm_concurrency"]}" class="input-field"></div>'
+        '<div class="flex items-end pb-1"><label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">'
+        f'<input name="ml_ocr_vlm_fallback" type="checkbox" value="true" {fb_checked}> '
+        'Fallback to local PP-OCRv5 if oMLX offline (unchecked = 503 retry)</label></div>'
+        '<div><label class="block text-xs text-txt-3 mb-1.5">Upstream ML URL (Faces &amp; OCR Gate)</label>'
+        f'<input name="ml_upstream_url" type="text" value="{escape(stats["upstream_url"])}" class="input-field font-mono text-xs"></div>'
+        '<div class="flex items-end pb-1"><div id="ml-gateway-save-result" class="text-xs font-mono"></div></div>'
+        '</form>'
+    )
+
+
+@app.post("/ml-gateway/settings", response_class=HTMLResponse)
+async def ml_gateway_save_settings(request: Request):
+    form = await request.form()
+    if "ml_clip_mode" in form:
+        mode = str(form["ml_clip_mode"]).strip().lower()
+        if mode in ("omlx", "passthrough"):
+            state_db.set_config("ml_clip_mode", mode)
+    if "ml_ocr_mode" in form:
+        mode = str(form["ml_ocr_mode"]).strip().lower()
+        if mode in ("passthrough", "vlm_gated"):
+            state_db.set_config("ml_ocr_mode", mode)
+    if "ml_embed_model" in form:
+        val = str(form["ml_embed_model"]).strip()
+        if val:
+            state_db.set_config("ml_embed_model", val)
+    if "ml_embed_query_prefix" in form:
+        state_db.set_config("ml_embed_query_prefix", str(form["ml_embed_query_prefix"]))
+    if "ml_embed_concurrency" in form:
+        try:
+            c = max(1, min(8, int(str(form["ml_embed_concurrency"]).strip())))
+            state_db.set_config("ml_embed_concurrency", str(c))
+        except ValueError:
+            pass
+    if "ml_ocr_vlm_model" in form:
+        val = str(form["ml_ocr_vlm_model"]).strip()
+        if val:
+            state_db.set_config("ml_ocr_vlm_model", val)
+    if "ml_ocr_vlm_concurrency" in form:
+        try:
+            c = max(1, min(4, int(str(form["ml_ocr_vlm_concurrency"]).strip())))
+            state_db.set_config("ml_ocr_vlm_concurrency", str(c))
+        except ValueError:
+            pass
+    state_db.set_config("ml_ocr_vlm_fallback", "true" if "ml_ocr_vlm_fallback" in form else "false")
+    if "ml_upstream_url" in form:
+        val = str(form["ml_upstream_url"]).strip()
+        if val:
+            state_db.set_config("ml_upstream_url", val)
+    ml_gateway.resolve_settings()
+    return HTMLResponse(
+        '<span class="text-ok text-xs font-mono" style="animation:fadeUp 0.3s ease-out">Saved</span>'
+    )
+
+
+@app.post("/ml-gateway/test-embed", response_class=HTMLResponse)
+async def ml_gateway_test_embed(request: Request):
+    """Quick interactive test of EmbeddingGemma 2 textual query."""
+    form = await request.form()
+    query = str(form.get("query", "")).strip()
+    if not query:
+        return HTMLResponse('<span class="text-warn text-xs font-mono">Enter a query first.</span>')
+    cfg = ml_gateway.resolve_settings()
+    t0 = _time.monotonic()
+    try:
+        vec_json, _ = await ml_gateway._handle_clip({"textual": {"modelName": cfg.embed_model}}, None, query, cfg)
+        vec = json.loads(vec_json)
+        norm = math.sqrt(sum(x * x for x in vec))
+        ms = round((_time.monotonic() - t0) * 1000.0, 1)
+        sent = f"{cfg.embed_query_prefix}{query}" if cfg.embed_query_prefix else query
+        return HTMLResponse(
+            '<div class="glass p-3 text-xs font-mono space-y-1">'
+            f'<div class="text-ok">OK · dim={len(vec)} · L2={norm:.4f} · {ms} ms · model={escape(cfg.embed_model)}</div>'
+            f'<div class="text-txt-3">Sent: <span class="text-txt-2">{escape(sent)}</span></div>'
+            '</div>'
+        )
+    except Exception as e:
+        return HTMLResponse(f'<div class="text-err text-xs font-mono">Error: {escape(str(e))}</div>')
+
+
+@app.post("/ml-gateway/test-ocr", response_class=HTMLResponse)
+async def ml_gateway_test_ocr(request: Request):
+    """Side-by-side playground comparing local PP-OCRv5 vs Gated VLM OCR on a real Immich asset."""
+    form = await request.form()
+    asset_id = str(form.get("asset_id", "")).strip()
+    try:
+        if not asset_id:
+            # Pick a random image from recent assets
+            sr = await immich.client.post(
+                f"{immich.api_url}/search/metadata",
+                json={"type": "IMAGE", "size": 50},
+            )
+            sr.raise_for_status()
+            items = sr.json().get("assets", {}).get("items", [])
+            if not items:
+                return HTMLResponse('<span class="text-warn text-xs">No image assets found.</span>')
+            asset_id = random.choice(items)["id"]
+
+        img_bytes = await immich.get_thumbnail(asset_id)
+        if not img_bytes:
+            return HTMLResponse(f'<span class="text-err text-xs">Could not fetch thumbnail for {escape(asset_id)}</span>')
+
+        cfg = ml_gateway.resolve_settings()
+        ocr_spec = {
+            "detection": {"modelName": "LATIN__PP-OCRv5_mobile", "options": {"minScore": 0.5, "maxResolution": 736}},
+            "recognition": {"modelName": "LATIN__PP-OCRv5_mobile", "options": {"minScore": 0.9}},
+        }
+
+        # 1. Local PP-OCRv5
+        t_local = _time.monotonic()
+        try:
+            local_resp = await ml_gateway._forward_upstream({"ocr": ocr_spec}, img_bytes, None, cfg, record_metrics=False)
+            local_lines = (local_resp.get("ocr") or {}).get("text") or []
+            local_ms = round((_time.monotonic() - t_local) * 1000.0, 1)
+            local_html = (
+                f'<pre class="text-xs font-mono text-txt-2 whitespace-pre-wrap">{escape(chr(10).join(local_lines))}</pre>'
+                if local_lines
+                else '<span class="text-txt-3 text-xs italic">(no text detected)</span>'
+            )
+        except Exception as e:
+            local_ms = round((_time.monotonic() - t_local) * 1000.0, 1)
+            local_html = f'<span class="text-err text-xs font-mono">{escape(str(e))}</span>'
+
+        # 2. Gated VLM OCR
+        t_vlm = _time.monotonic()
+        try:
+            vlm_ocr, _ = await ml_gateway._handle_ocr_vlm_gated(ocr_spec, img_bytes, cfg)
+            vlm_lines = vlm_ocr.get("text") or []
+            vlm_ms = round((_time.monotonic() - t_vlm) * 1000.0, 1)
+            vlm_html = (
+                f'<pre class="text-xs font-mono text-txt whitespace-pre-wrap">{escape(chr(10).join(vlm_lines))}</pre>'
+                if vlm_lines
+                else '<span class="text-txt-3 text-xs italic">(gate skipped / no readable text)</span>'
+            )
+        except Exception as e:
+            vlm_ms = round((_time.monotonic() - t_vlm) * 1000.0, 1)
+            vlm_html = f'<span class="text-err text-xs font-mono">{escape(str(e))}</span>'
+
+        return HTMLResponse(
+            '<div class="glass p-4 space-y-4">'
+            '<div class="flex items-center gap-4">'
+            f'<img src="/assets/{escape(asset_id)}/thumbnail" class="w-36 h-36 object-cover rounded-lg border border-edge">'
+            '<div class="text-xs font-mono space-y-1">'
+            f'<div class="text-txt-3">Asset ID: <span class="text-txt-2">{escape(asset_id)}</span></div>'
+            f'<div class="text-txt-3">VLM Model: <span class="text-warm">{escape(cfg.ocr_vlm_model)}</span></div>'
+            '</div></div>'
+            '<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">'
+            '<div class="bg-base-deep p-3 rounded-lg border border-edge space-y-2">'
+            f'<div class="text-xs font-mono text-txt-3">Local PP-OCRv5 · <span class="text-txt-2">{local_ms} ms</span></div>'
+            f'{local_html}</div>'
+            '<div class="bg-base-deep p-3 rounded-lg border border-edge space-y-2">'
+            f'<div class="text-xs font-mono text-warm">Gated VLM OCR ({escape(cfg.ocr_vlm_model)}) · <span class="text-txt-2">{vlm_ms} ms</span></div>'
+            f'{vlm_html}</div>'
+            '</div></div>'
+        )
+    except Exception as e:
+        return HTMLResponse(f'<div class="text-err text-xs font-mono">Error: {escape(str(e))}</div>')
 
 if __name__ == "__main__":
     import uvicorn

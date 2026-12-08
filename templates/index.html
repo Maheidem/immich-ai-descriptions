@@ -284,19 +284,20 @@
     <div class="flex items-end justify-between mb-10 fade-up relative">
         <div>
             <h1 class="font-display text-2xl font-bold tracking-tight text-txt">
-                <span class="text-warm">Immich</span> AI Descriptions
+                <span class="text-warm">Immich</span> AI Hub
             </h1>
-            <p class="text-txt-3 text-xs mt-1 font-mono tracking-wider">PHOTO DESCRIPTION PIPELINE</p>
+            <p class="text-txt-3 text-xs mt-1 font-mono tracking-wider">SMART SEARCH · VLM OCR · PHOTO DESCRIPTIONS</p>
         </div>
         <div class="flex items-center gap-2">
             <div class="dot dot-ok dot-pulse"></div>
-            <span class="text-txt-3 text-xs font-mono">custom-ai-desc</span>
+            <span class="text-txt-3 text-xs font-mono">immich-ai-hub</span>
         </div>
     </div>
 
     <!-- Tabs -->
     <div class="flex gap-8 mb-8 border-b border-edge fade-up delay-1">
         <button class="tab-btn active" onclick="showTab('dashboard', this)">Dashboard</button>
+        <button class="tab-btn" onclick="showTab('ml-gateway', this)">ML Gateway</button>
         <button class="tab-btn" onclick="showTab('settings', this)">Settings</button>
         <button class="tab-btn" onclick="showTab('assets', this)">Assets</button>
         <button class="tab-btn" onclick="showTab('preview', this)">Preview</button>
@@ -304,6 +305,12 @@
 
     <!-- ==================== DASHBOARD ==================== -->
     <div id="tab-dashboard" class="tab-content">
+
+        <!-- ML Gateway Live Summary -->
+        <div id="ml-gateway-summary" class="glass px-5 py-3.5 mb-5 fade-up delay-1"
+             hx-get="/ml-gateway/summary" hx-trigger="load, every 5s" hx-swap="innerHTML">
+            <span class="text-xs text-txt-3 font-mono">Loading ML Gateway status...</span>
+        </div>
 
         <!-- Stats Cards -->
         <div id="stats-cards" class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-8 fade-up delay-2"
@@ -469,6 +476,49 @@
             </div>
         </div>
         {% endif %}
+    </div>
+
+    <!-- ==================== ML GATEWAY ==================== -->
+    <div id="tab-ml-gateway" class="tab-content hidden space-y-6">
+        <div class="glass p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h2 class="font-display text-base font-semibold text-txt">Live Metrics</h2>
+                <button type="button" hx-get="/ml-gateway/metrics" hx-target="#ml-gateway-metrics" hx-swap="innerHTML"
+                        class="btn btn-ghost btn-sm">Refresh</button>
+            </div>
+            <div id="ml-gateway-metrics" hx-get="/ml-gateway/metrics" hx-trigger="load, every 5s" hx-swap="innerHTML">
+                <span class="text-xs text-txt-3 font-mono">Loading metrics...</span>
+            </div>
+        </div>
+
+        <div class="glass p-6 space-y-4">
+            <h2 class="font-display text-base font-semibold text-txt">Routing &amp; Models</h2>
+            <div id="ml-gateway-settings" hx-get="/ml-gateway/panel" hx-trigger="load" hx-swap="innerHTML">
+                <span class="text-xs text-txt-3 font-mono">Loading settings...</span>
+            </div>
+        </div>
+
+        <div class="glass p-6 space-y-5">
+            <h2 class="font-display text-base font-semibold text-txt">Playground</h2>
+
+            <form hx-post="/ml-gateway/test-embed" hx-target="#embed-test-result" hx-swap="innerHTML"
+                  class="flex flex-wrap gap-2 items-center">
+                <input name="query" type="text" placeholder="Testar busca semântica (ex: gato dormindo no sofá)"
+                       class="input-field flex-1 min-w-[240px]">
+                <button type="submit" class="btn btn-primary btn-sm">Test Embedding</button>
+            </form>
+            <div id="embed-test-result"></div>
+
+            <div class="border-t border-edge pt-4 space-y-3">
+                <form hx-post="/ml-gateway/test-ocr" hx-target="#ocr-test-result" hx-swap="innerHTML"
+                      class="flex flex-wrap gap-2 items-center">
+                    <input name="asset_id" type="text" placeholder="Asset ID opcional (vazio = foto aleatória)"
+                           class="input-field flex-1 min-w-[240px] font-mono text-xs">
+                    <button type="submit" class="btn btn-primary btn-sm">Compare PP-OCRv5 vs Gated VLM OCR</button>
+                </form>
+                <div id="ocr-test-result"></div>
+            </div>
+        </div>
     </div>
 
     <!-- ==================== SETTINGS ==================== -->
