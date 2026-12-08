@@ -1290,19 +1290,22 @@ async def _check_backends_health() -> dict:
     return out
 
 
-def _pick_random_ocr_asset_id() -> Optional[str]:
-    """Pick a random asset ID that actually has OCR text in Immich postgres (autocommit read-only)."""
+def _pick_random_ocr_asset_ids(limit: int = 8) -> list[str]:
+    """Pick random active IMAGE asset IDs with OCR text (autocommit read-only)."""
     try:
         conn = immich._get_db()
         if conn is None:
-            return None
-        row = conn.execute(
-            'SELECT "assetId" FROM asset_ocr WHERE length(trim(text)) > 15 '
-            'ORDER BY random() LIMIT 1'
-        ).fetchone()
-        return str(row[0]) if row else None
+            return []
+        rows = conn.execute(
+            'SELECT o."assetId" FROM asset_ocr o '
+            'JOIN asset a ON a.id = o."assetId" '
+            'WHERE a."deletedAt" IS NULL AND a.type = %s AND length(trim(o.text)) > 15 '
+            'ORDER BY random() LIMIT %s',
+            ("IMAGE", limit),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
     except Exception:
-        return None
+        return []
 
 
 @app.get("/ping", response_class=PlainTextResponse)
@@ -1576,11 +1579,19 @@ async def playground_ocr(request: Request):
     asset_id = str(form.get("asset_id", "")).strip()
     try:
         source_note = "Asset informado"
-        if not asset_id:
-            asset_id = await asyncio.to_thread(_pick_random_ocr_asset_id) or ""
-            if asset_id:
-                source_note = "Foto aleatória com texto (via asset_ocr)"
-            else:
+        img_bytes = None
+        if asset_id:
+            img_bytes = await immich.get_thumbnail(asset_id)
+        else:
+            candidates = await asyncio.to_thread(_pick_random_ocr_asset_ids, 8)
+            for cand in candidates:
+                b = await immich.get_thumbnail(cand)
+                if b:
+                    asset_id = cand
+                    img_bytes = b
+                    source_note = "Foto aleatória com texto (via asset_ocr)"
+                    break
+            if not img_bytes:
                 sr = await immich.client.post(
                     f"{immich.api_url}/search/metadata",
                     json={"type": "IMAGE", "size": 50},
@@ -1590,9 +1601,8 @@ async def playground_ocr(request: Request):
                 if not items:
                     return HTMLResponse('<span class="text-warn text-xs">No image assets found.</span>')
                 asset_id = random.choice(items)["id"]
+                img_bytes = await immich.get_thumbnail(asset_id)
                 source_note = "Foto aleatória recente"
-
-        img_bytes = await immich.get_thumbnail(asset_id)
         if not img_bytes:
             return HTMLResponse(f'<span class="text-err text-xs">Could not fetch thumbnail for {escape(asset_id)}</span>')
 

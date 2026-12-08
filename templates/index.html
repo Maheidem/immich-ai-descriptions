@@ -425,7 +425,9 @@
                 <h2 class="font-display text-base font-semibold text-txt">1. Semantic Search Test</h2>
                 <p class="text-xs text-txt-3 mt-0.5">Runs a real Smart Search query on Immich using <span class="font-mono text-txt-2">{{ ml.embed_model or 'embeddinggemma-2' }}</span> and shows the top 8 matching photos.</p>
             </div>
-            <form hx-post="/playground/search" hx-target="#pg-search-result" hx-swap="innerHTML" class="flex flex-wrap gap-2">
+            <form hx-post="/playground/search" hx-target="#pg-search-result" hx-swap="innerHTML"
+                  hx-on::before-request="document.getElementById('pg-search-result').innerHTML='<div class=&quot;text-xs font-mono text-warm&quot;>Searching Immich...</div>'"
+                  class="flex flex-wrap gap-2">
                 <input name="query" type="text" placeholder="Ex: gato dormindo, nota fiscal, praia pôr do sol, comida na mesa..."
                        class="input-field flex-1 min-w-[240px]">
                 <button type="submit" class="btn btn-primary btn-sm">Search Photos</button>
@@ -439,7 +441,9 @@
                 <h2 class="font-display text-base font-semibold text-txt">2. OCR Quality Comparison (PP-OCRv5 vs Gated VLM)</h2>
                 <p class="text-xs text-txt-3 mt-0.5">Picks a real photo that contains text (or your Asset ID) and compares local PP-OCRv5 against Gated VLM OCR on oMLX side-by-side.</p>
             </div>
-            <form hx-post="/playground/ocr" hx-target="#pg-ocr-result" hx-swap="innerHTML" class="flex flex-wrap gap-2">
+            <form hx-post="/playground/ocr" hx-target="#pg-ocr-result" hx-swap="innerHTML"
+                  hx-on::before-request="document.getElementById('pg-ocr-result').innerHTML='<div class=&quot;text-xs font-mono text-warm&quot;>Comparing PP-OCRv5 vs Gated VLM OCR... (a new aspect ratio may compile once on GPU)</div>'"
+                  class="flex flex-wrap gap-2">
                 <input name="asset_id" type="text" placeholder="Asset ID opcional (deixe vazio para sortear foto com texto)"
                        class="input-field flex-1 min-w-[240px] font-mono text-xs">
                 <button type="submit" class="btn btn-primary btn-sm">Compare OCR</button>
