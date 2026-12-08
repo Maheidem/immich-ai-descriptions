@@ -1743,6 +1743,12 @@ async def cleaner_panel():
         else ""
     )
 
+    scan_btn = (
+        '<button disabled class="btn btn-primary btn-sm opacity-60 cursor-wait">Scanning...</button>'
+        '<button hx-post="/cleaner/stop" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-err">Stop</button>'
+        if running
+        else '<button hx-post="/cleaner/scan" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Scan Now</button>'
+    )
     return HTMLResponse(
         '<div class="space-y-5">'
         '<div class="glass p-5 flex flex-wrap items-center justify-between gap-4">'
@@ -1755,12 +1761,7 @@ async def cleaner_panel():
         f'<span>Dismissed: <b class="text-txt-2">{counts["dismissed"]}</b></span>'
         '</div></div>'
         '<div class="flex flex-wrap gap-2">'
-        (
-            '<button disabled class="btn btn-primary btn-sm opacity-60 cursor-wait">Scanning...</button>'
-            '<button hx-post="/cleaner/stop" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-err">Stop</button>'
-            if running
-            else '<button hx-post="/cleaner/scan" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Scan Now</button>'
-        )
+        f'{scan_btn}'
         f'{archive_all_btn}'
         '</div></div>'
         f'<div class="glass p-5 space-y-3"><h3 class="font-display text-sm font-semibold text-txt">Review Queue</h3>{list_html}</div>'
