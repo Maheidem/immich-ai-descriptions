@@ -378,7 +378,14 @@ async def save_settings(request: Request):
 # --- Provider CRUD ---
 
 DEFAULT_EXTRA_PARAMS = json.dumps(
-    {"top_k": 40, "top_p": 0.95, "min_p": 0.05, "repeat_penalty": 1.1, "reasoning_format": "none"},
+    {
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "repetition_penalty": 1.0,
+        "reasoning_effort": "off",
+    },
     indent=2,
 )
 

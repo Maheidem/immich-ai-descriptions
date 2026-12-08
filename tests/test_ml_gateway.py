@@ -201,7 +201,8 @@ async def test_ocr_vlm_gated_calls_vlm_when_boxes_present(tmp_path):
             )
         body = json.loads(request.content.decode())
         assert body["model"] == "main"
-        assert body["reasoning_format"] == "none"
+        assert body["reasoning_effort"] == "off"
+        assert body["presence_penalty"] == 1.5
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": "Nota Fiscal\nTotal R$ 42,50"}}]},

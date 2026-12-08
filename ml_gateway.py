@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -160,7 +161,11 @@ def _clean_vlm_ocr_lines(raw_text: str) -> list[str]:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and re.search(r"[A-Za-z0-9\u00C0-\u024F]", line)
+    ]
 
 
 class MLGateway:
@@ -371,9 +376,14 @@ class MLGateway:
                 ],
             }],
             "max_tokens": 1024,
-            "temperature": 0.0,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 1.5,
+            "repetition_penalty": 1.0,
+            "reasoning_effort": "off",
             "stream": False,
-            "reasoning_format": "none",
         }
 
         vlm_t0 = time.monotonic()
@@ -526,6 +536,12 @@ class MLGateway:
 
         try:
             resp = await self._client.post(url, data=data, files=files, timeout=120.0)
+        except httpx.TimeoutException as e:
+            msg = f"Upstream ML timeout ({url}) — model may be compiling on GPU: {e}"
+            for k in metric_keys:
+                self.metrics[k].record_error(msg)
+            logger.warning(msg)
+            raise HTTPException(504, msg)
         except httpx.HTTPError as e:
             msg = f"Upstream ML unreachable ({url}): {e}"
             for k in metric_keys:
