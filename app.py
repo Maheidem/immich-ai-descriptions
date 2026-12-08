@@ -1693,11 +1693,20 @@ async def cleaner_panel():
         else '<span class="text-ok font-mono text-xs">Dry-Run (Review Queue)</span>'
     )
     running = cleaner.progress.running
-    status_line = (
-        f'<span class="text-warm font-mono text-xs">{escape(cleaner.progress.message)}</span>'
-        if running
-        else f'<span class="text-txt-3 font-mono text-xs">{escape(cleaner.progress.message)}</span>'
-    )
+    if running:
+        p = cleaner.progress
+        status_line = (
+            '<div class="space-y-2 mt-1">'
+            '<div class="flex items-center gap-2 text-xs font-mono text-warm">'
+            '<span class="dot dot-warn dot-pulse"></span>'
+            f'<span>{escape(p.message)} (scanned: {p.scanned} · candidates: {p.candidates} · confirmed: {p.confirmed})</span>'
+            '</div>'
+            '<div class="w-full h-1.5 bg-base-deep rounded-full overflow-hidden">'
+            '<div class="h-full bg-warm progress-active w-full"></div>'
+            '</div></div>'
+        )
+    else:
+        status_line = f'<span class="text-txt-3 font-mono text-xs">{escape(cleaner.progress.message)}</span>'
 
     cards = []
     for item in pending:
@@ -1746,7 +1755,12 @@ async def cleaner_panel():
         f'<span>Dismissed: <b class="text-txt-2">{counts["dismissed"]}</b></span>'
         '</div></div>'
         '<div class="flex flex-wrap gap-2">'
-        '<button hx-post="/cleaner/scan" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Scan Now</button>'
+        (
+            '<button disabled class="btn btn-primary btn-sm opacity-60 cursor-wait">Scanning...</button>'
+            '<button hx-post="/cleaner/stop" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-err">Stop</button>'
+            if running
+            else '<button hx-post="/cleaner/scan" hx-target="#cleaner-panel" hx-swap="innerHTML" class="btn btn-primary btn-sm">Scan Now</button>'
+        )
         f'{archive_all_btn}'
         '</div></div>'
         f'<div class="glass p-5 space-y-3"><h3 class="font-display text-sm font-semibold text-txt">Review Queue</h3>{list_html}</div>'
@@ -1760,6 +1774,15 @@ async def cleaner_start_scan():
     if not (_cleaner_task and not _cleaner_task.done()):
         _cleaner_task = asyncio.create_task(cleaner.run_scan())
         await asyncio.sleep(0.2)
+    return await cleaner_panel()
+
+
+
+
+@app.post("/cleaner/stop", response_class=HTMLResponse)
+async def cleaner_stop_scan():
+    cleaner.stop()
+    await asyncio.sleep(0.1)
     return await cleaner_panel()
 
 
