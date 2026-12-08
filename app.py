@@ -1359,11 +1359,12 @@ async def hub_overview():
     active_eng = _get_active_engine()
     if is_running and active_eng:
         p = active_eng.progress
-        pct = round(100 * p.processed / p.total, 1) if p.total else 0
+        completed = p.done + p.failed + p.skipped
+        pct = round(100 * completed / p.total, 1) if p.total else 0
         run_status_html = (
             f'<div class="mt-3 space-y-1.5">'
             f'<div class="flex justify-between text-xs font-mono text-warm">'
-            f'<span>Running: {p.processed}/{p.total}</span><span>{pct}%</span></div>'
+            f'<span>Running: {completed}/{p.total}</span><span>{pct}%</span></div>'
             f'<div class="w-full h-1.5 bg-base-deep rounded-full overflow-hidden">'
             f'<div class="h-full bg-warm progress-active" style="width:{pct}%"></div></div></div>'
         )
