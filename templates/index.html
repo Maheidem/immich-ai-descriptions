@@ -281,7 +281,7 @@
     <div class="ambient-glow"></div>
 
     <!-- Header -->
-    <div class="flex items-end justify-between mb-10 fade-up relative">
+    <div class="flex items-end justify-between mb-8 fade-up relative">
         <div>
             <h1 class="font-display text-2xl font-bold tracking-tight text-txt">
                 <span class="text-warm">Immich</span> AI Hub
@@ -294,369 +294,334 @@
         </div>
     </div>
 
-    <!-- Tabs -->
+    <!-- 4 Clean Tabs -->
     <div class="flex gap-8 mb-8 border-b border-edge fade-up delay-1">
-        <button class="tab-btn active" onclick="showTab('dashboard', this)">Dashboard</button>
-        <button class="tab-btn" onclick="showTab('ml-gateway', this)">ML Gateway</button>
+        <button class="tab-btn active" onclick="showTab('overview', this)">Overview</button>
+        <button class="tab-btn" onclick="showTab('descriptions', this)">Descriptions</button>
+        <button class="tab-btn" onclick="showTab('playground', this)">Playground</button>
         <button class="tab-btn" onclick="showTab('settings', this)">Settings</button>
-        <button class="tab-btn" onclick="showTab('assets', this)">Assets</button>
-        <button class="tab-btn" onclick="showTab('preview', this)">Preview</button>
     </div>
 
-    <!-- ==================== DASHBOARD ==================== -->
-    <div id="tab-dashboard" class="tab-content">
-
-        <!-- ML Gateway Live Summary -->
-        <div id="ml-gateway-summary" class="glass px-5 py-3.5 mb-5 fade-up delay-1"
-             hx-get="/ml-gateway/summary" hx-trigger="load, every 5s" hx-swap="innerHTML">
-            <span class="text-xs text-txt-3 font-mono">Loading ML Gateway status...</span>
+    <!-- ==================== 1. OVERVIEW ==================== -->
+    <div id="tab-overview" class="tab-content space-y-6">
+        <div id="hub-overview" hx-get="/hub/overview" hx-trigger="load, every 5s" hx-swap="innerHTML">
+            <div class="glass p-6 text-xs text-txt-3 font-mono">Loading Immich AI Hub status...</div>
         </div>
 
-        <!-- Stats Cards -->
-        <div id="stats-cards" class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-8 fade-up delay-2"
-             hx-get="/stats" hx-trigger="load, every 3s" hx-swap="innerHTML">
-            <div class="glass p-5">
-                <div class="font-display text-3xl font-bold text-ok stat-glow-ok">{{ stats.done or 0 }}</div>
-                <div class="text-txt-3 text-xs mt-2 font-mono uppercase tracking-widest">Done</div>
+        <!-- Quick Actions -->
+        <div class="glass p-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+                <div class="font-display text-sm font-semibold text-txt">Quick Actions</div>
+                <p class="text-xs text-txt-3 mt-0.5">Trigger incremental descriptions for new photos, or explore the Playground to validate search &amp; OCR quality.</p>
             </div>
-            <div class="glass p-5">
-                <div class="font-display text-3xl font-bold text-err stat-glow-err">{{ stats.failed or 0 }}</div>
-                <div class="text-txt-3 text-xs mt-2 font-mono uppercase tracking-widest">Failed</div>
-            </div>
-            <div class="glass p-5">
-                <div class="font-display text-3xl font-bold text-warn stat-glow-warn">{{ stats.skipped or 0 }}</div>
-                <div class="text-txt-3 text-xs mt-2 font-mono uppercase tracking-widest">Skipped</div>
-            </div>
-            <div class="glass p-5">
-                <div class="font-display text-3xl font-bold text-cool">-</div>
-                <div class="text-txt-3 text-xs mt-2 font-mono uppercase tracking-widest">Remaining</div>
+            <div class="flex flex-wrap gap-2">
+                <button hx-post="/run/start" hx-swap="none" class="btn btn-primary btn-sm">Process New Photos</button>
+                <button hx-post="/run/stop" hx-swap="none" class="btn btn-ghost btn-sm">Stop</button>
+                <button type="button" onclick="document.querySelectorAll('.tab-btn')[2].click()" class="btn btn-ghost btn-sm">Open Playground →</button>
             </div>
         </div>
 
-        <!-- Progress / Controls -->
-        <div class="glass p-5 mb-6 fade-up delay-3"
-             id="run-controls"
-             hx-get="/run/status"
-             hx-trigger="every 2s"
-             hx-swap="innerHTML">
-            <div class="space-y-4">
-                {% if progress and progress.running %}
-                <div class="flex items-center gap-3">
-                    <button onclick="fetch('/run/stop',{method:'POST'})" class="btn btn-danger btn-sm">Stop</button>
-                    <div class="dot dot-warn dot-pulse"></div>
-                    <span class="text-txt-2 text-sm">Processing...</span>
-                </div>
-                <div class="flex justify-between text-sm">
-                    <span class="text-txt-2">{{ progress.message }}</span>
-                    <span class="font-mono text-warm text-xs">{{ progress.done + progress.failed + progress.skipped }}/{{ progress.total }}</span>
-                </div>
-                <div class="w-full bg-base-deep rounded-full h-2 overflow-hidden">
-                    {% set completed = progress.done + progress.failed + progress.skipped %}
-                    {% set pct = ((completed / (progress.total or 1)) * 100)|int %}
-                    <div class="progress-active rounded-full h-2 transition-all duration-500"
-                         style="width:{{ pct }}%"></div>
-                </div>
-                <div class="flex gap-6 text-xs font-mono">
-                    <span class="text-ok">{{ progress.done }} done</span>
-                    <span class="text-err">{{ progress.failed }} failed</span>
-                    <span class="text-warn">{{ progress.skipped }} skip</span>
-                    <span class="text-txt-3">{{ "%.1f"|format(progress.rate) }}/min</span>
-                </div>
-                {% if progress.provider_stats %}
-                <div class="mt-3 pt-3 border-t border-edge space-y-1.5">
-                    <div class="text-txt-3 text-xs font-mono uppercase tracking-widest mb-1">Per Provider</div>
-                    {% for pid, ps in progress.provider_stats.items() %}
-                    {% set status_dot = {'active': 'dot-ok', 'backoff': 'dot-warn dot-pulse', 'exhausted': 'dot-err dot-pulse', 'disabled': 'dot-err'}.get(ps.status or 'active', 'dot-warn') %}
-                    <div class="flex justify-between items-center text-xs">
-                        <span class="text-txt-3 font-mono">
-                            <span class="dot {{ status_dot }}" style="margin-right:6px"></span>
-                            #{{ pid }} <span class="text-txt-2">{{ ps.model or '?' }}</span>
-                        </span>
-                        <span class="font-mono">
-                            <span class="text-ok">{{ ps.done }}</span> /
-                            <span class="text-err">{{ ps.failed }}</span>
-                            &middot; <span class="text-txt-3">{{ "%.1f"|format(ps.rate) }}/min</span>
-                        </span>
-                    </div>
-                    {% endfor %}
-                </div>
-                {% endif %}
-                {% else %}
-                <div class="flex items-center gap-3 flex-wrap">
-                    <button onclick="fetch('/run/start',{method:'POST'})" class="btn btn-warm btn-sm">Start Processing</button>
-                    <button onclick="fetch('/run/reset-failed',{method:'POST'})" class="btn btn-ghost btn-sm">Reset Failed</button>
-                    <button onclick="if(confirm('This will clear ALL tracking and re-describe every photo from scratch. Existing descriptions in Immich will be overwritten.'))fetch('/run/start?fresh=true',{method:'POST'})"
-                        class="btn btn-ghost btn-sm text-err">Start Fresh</button>
-                </div>
-                <div class="mt-2 space-y-1 text-txt-3" style="font-size:11px">
-                    <p><span class="text-warm">Start Processing</span> — scans your library, skips already-described photos, processes the rest</p>
-                    <p><span class="text-txt-2">Reset Failed</span> — clears failed records so they get retried on next run</p>
-                    <p><span class="text-err">Start Fresh</span> — wipes all tracking and re-processes every photo from scratch</p>
-                </div>
-                {% endif %}
+        <!-- Recent Descriptions -->
+        <div class="glass p-5">
+            <div class="flex items-center justify-between mb-4">
+                <h2 class="font-display text-sm font-semibold text-txt">Recent Descriptions</h2>
+                <span class="text-xs font-mono text-txt-3">auto-refresh 10s</span>
+            </div>
+            <div id="recent-list" hx-get="/recent" hx-trigger="load, every 10s" hx-swap="innerHTML">
+                <span class="text-xs text-txt-3 font-mono">Loading recent descriptions...</span>
             </div>
         </div>
+    </div>
 
-        <!-- Endpoint Health -->
-        <div class="glass p-5 mb-6 fade-up delay-4">
-            <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3 mb-3">LLM Providers</h3>
-            <div hx-get="/endpoints" hx-trigger="load, every 30s" hx-swap="innerHTML">
-                <span class="text-txt-3 text-xs">Checking...</span>
-            </div>
-        </div>
-
-        <!-- Quality Audit -->
-        <div class="glass p-5 mb-6 fade-up delay-4">
-            <div class="flex items-center justify-between mb-3">
-                <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3">Quality Audit</h3>
-                <button onclick="fetch('/audit/start',{method:'POST'}).then(r=>r.json()).then(d=>{if(d.error)alert(d.error)})"
-                    class="btn btn-ghost btn-sm">Run Audit</button>
-            </div>
-            <div hx-get="/audit/status" hx-trigger="every 3s" hx-swap="innerHTML">
-                <span class="text-txt-3 text-xs">Scores existing descriptions for repetition. Flags bad ones as failed for retry.</span>
-            </div>
-        </div>
-
-        <!-- Recent Activity -->
-        <div class="glass p-5 mb-6 fade-up delay-5">
-            <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3 mb-4">Recent Activity</h3>
-            <div id="recent-activity" hx-get="/recent" hx-trigger="load, every 3s" hx-swap="innerHTML">
-                <div class="overflow-x-auto">
-                    {% if recent %}
-                    <table class="data-table">
-                        <thead><tr>
-                            <th>Status</th><th>Asset</th><th>Preview</th><th>Model</th><th>Time</th>
-                        </tr></thead>
-                        <tbody>
-                        {% for a in recent %}
-                        <tr>
-                            <td>
-                                {% if a.status == 'done' %}<span class="dot dot-ok"></span>
-                                {% elif a.status == 'failed' %}<span class="dot dot-err"></span>
-                                {% else %}<span class="dot dot-warn"></span>{% endif %}
-                            </td>
-                            <td class="font-mono text-txt-2 text-xs">{{ a.asset_id[:12] }}...</td>
-                            <td class="text-xs max-w-xs truncate text-txt-2">{{ (a.description_preview or a.error or '')[:80] }}</td>
-                            <td class="font-mono text-xs text-txt-3">{{ a.model_used or '-' }}</td>
-                            <td class="font-mono text-xs text-txt-3">{{ a.duration_ms }}ms</td>
-                        </tr>
-                        {% endfor %}
-                        </tbody>
-                    </table>
-                    {% else %}
-                    <p class="text-txt-3 text-xs">No activity yet.</p>
-                    {% endif %}
+    <!-- ==================== 2. DESCRIPTIONS ==================== -->
+    <div id="tab-descriptions" class="tab-content hidden space-y-6">
+        <!-- Pipeline Controls -->
+        <div class="glass p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                    <h2 class="font-display text-base font-semibold text-txt">Description Pipeline</h2>
+                    <p class="text-xs text-txt-3 mt-0.5">
+                        Schedule: <span class="font-mono text-txt-2">{{ sched.mode }} {{ sched.schedule_time if sched.mode == 'daily' else (sched.interval_hours|string + 'h') }}</span>
+                        · Next run: <span class="font-mono {{ 'text-warn' if sched.is_overdue else 'text-txt-2' }}">{{ sched.next_run.strftime('%d/%m %H:%M') }} ({{ sched.countdown_human }})</span>
+                    </p>
                 </div>
+                <div class="flex flex-wrap gap-2">
+                    <button hx-post="/run/start" hx-swap="none" class="btn btn-primary btn-sm">Process New Photos</button>
+                    <button hx-post="/run/stop" hx-swap="none" class="btn btn-ghost btn-sm">Stop</button>
+                </div>
+            </div>
+
+            <!-- Live Run Progress -->
+            <div id="run-status" hx-get="/run/status" hx-trigger="load, every 3s" hx-swap="innerHTML"></div>
+
+            <!-- Maintenance Actions (clearly explained) -->
+            <div class="pt-4 border-t border-edge flex flex-wrap items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center gap-2">
+                    <button hx-post="/audit/start" hx-swap="none" class="btn btn-ghost btn-sm"
+                            title="Re-scores existing descriptions for repetition or length problems and flags bad ones for regeneration">
+                        Quality Audit
+                    </button>
+                    <button hx-post="/run/reset-failed" hx-swap="none" class="btn btn-ghost btn-sm"
+                            title="Clears failed status so failed photos are retried on the next run">
+                        Retry Failed ({{ stats.failed or 0 }})
+                    </button>
+                    <button hx-post="/run/start?fresh=true" hx-swap="none"
+                            hx-confirm="Clear all processed history and re-describe every photo from scratch?"
+                            class="btn btn-ghost btn-sm text-err">
+                        Full Reprocess
+                    </button>
+                </div>
+                <div id="audit-status" hx-get="/audit/status" hx-trigger="load, every 5s" hx-swap="innerHTML"></div>
             </div>
         </div>
 
         <!-- Run History -->
-        {% if runs %}
-        <div class="glass p-5 fade-up">
-            <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3 mb-4">Run History</h3>
-            <div class="overflow-x-auto">
-                <table class="data-table">
-                    <thead><tr>
-                        <th>#</th><th>Mode</th><th>Done</th><th>Failed</th><th>Skipped</th><th>Started</th><th>Finished</th>
-                    </tr></thead>
-                    <tbody>
-                    {% for r in runs %}
-                    <tr>
-                        <td class="font-mono text-xs text-txt-3">{{ r.id }}</td>
-                        <td class="text-xs text-txt-2">{{ r.mode or '-' }}</td>
-                        <td class="font-mono text-xs text-ok">{{ r.done or 0 }}</td>
-                        <td class="font-mono text-xs text-err">{{ r.failed or 0 }}</td>
-                        <td class="font-mono text-xs text-warn">{{ r.skipped or 0 }}</td>
-                        <td class="font-mono text-xs text-txt-3">{{ (r.started_at or '')[:19] }}</td>
-                        <td class="font-mono text-xs text-txt-3">{{ (r.finished_at or 'running')[:19] }}</td>
-                    </tr>
-                    {% endfor %}
-                    </tbody>
-                </table>
-            </div>
+        <div class="glass p-5">
+            <h3 class="font-display text-sm font-semibold text-txt mb-3">Run History</h3>
+            {% if runs %}
+            <table class="data-table">
+                <thead><tr><th>#</th><th>Started</th><th>Mode</th><th>Done</th><th>Failed</th><th>Skipped</th></tr></thead>
+                <tbody>
+                {% for r in runs %}
+                <tr>
+                    <td class="font-mono text-txt-3">{{ r.id }}</td>
+                    <td class="font-mono text-txt-2">{{ r.started_at[:16].replace('T', ' ') }}</td>
+                    <td class="font-mono text-txt-3">{{ r.mode }}</td>
+                    <td class="font-mono text-ok">{{ r.done }}</td>
+                    <td class="font-mono {{ 'text-err' if r.failed else 'text-txt-3' }}">{{ r.failed }}</td>
+                    <td class="font-mono text-txt-3">{{ r.skipped }}</td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <p class="text-xs text-txt-3">No runs recorded yet.</p>
+            {% endif %}
         </div>
-        {% endif %}
+
+        <!-- Asset Browser -->
+        <div class="glass p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <h3 class="font-display text-sm font-semibold text-txt">Processed Library</h3>
+                <div class="flex gap-2">
+                    <button hx-get="/assets" hx-target="#assets-table" hx-swap="innerHTML" class="btn btn-ghost btn-sm">All</button>
+                    <button hx-get="/assets?status=done" hx-target="#assets-table" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-ok">Done</button>
+                    <button hx-get="/assets?status=failed" hx-target="#assets-table" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-err">Failed</button>
+                    <button hx-get="/assets?status=skipped" hx-target="#assets-table" hx-swap="innerHTML" class="btn btn-ghost btn-sm text-warn">Skipped</button>
+                </div>
+            </div>
+            <div id="assets-table" hx-get="/assets" hx-trigger="intersect once" hx-swap="innerHTML">
+                <span class="text-xs text-txt-3 font-mono">Click a filter to load assets...</span>
+            </div>
+            <div id="asset-detail"></div>
+        </div>
     </div>
 
-    <!-- ==================== ML GATEWAY ==================== -->
-    <div id="tab-ml-gateway" class="tab-content hidden space-y-6">
+    <!-- ==================== 3. PLAYGROUND ==================== -->
+    <div id="tab-playground" class="tab-content hidden space-y-6">
+        <!-- 1. Visual Semantic Search -->
+        <div class="glass p-6 space-y-4">
+            <div>
+                <h2 class="font-display text-base font-semibold text-txt">1. Semantic Search Test</h2>
+                <p class="text-xs text-txt-3 mt-0.5">Runs a real Smart Search query on Immich using <span class="font-mono text-txt-2">{{ ml.embed_model or 'embeddinggemma-2' }}</span> and shows the top 8 matching photos.</p>
+            </div>
+            <form hx-post="/playground/search" hx-target="#pg-search-result" hx-swap="innerHTML" class="flex flex-wrap gap-2">
+                <input name="query" type="text" placeholder="Ex: gato dormindo, nota fiscal, praia pôr do sol, comida na mesa..."
+                       class="input-field flex-1 min-w-[240px]">
+                <button type="submit" class="btn btn-primary btn-sm">Search Photos</button>
+            </form>
+            <div id="pg-search-result"></div>
+        </div>
+
+        <!-- 2. OCR Side-by-Side Comparison -->
+        <div class="glass p-6 space-y-4">
+            <div>
+                <h2 class="font-display text-base font-semibold text-txt">2. OCR Quality Comparison (PP-OCRv5 vs Gated VLM)</h2>
+                <p class="text-xs text-txt-3 mt-0.5">Picks a real photo that contains text (or your Asset ID) and compares local PP-OCRv5 against Gated VLM OCR on oMLX side-by-side.</p>
+            </div>
+            <form hx-post="/playground/ocr" hx-target="#pg-ocr-result" hx-swap="innerHTML" class="flex flex-wrap gap-2">
+                <input name="asset_id" type="text" placeholder="Asset ID opcional (deixe vazio para sortear foto com texto)"
+                       class="input-field flex-1 min-w-[240px] font-mono text-xs">
+                <button type="submit" class="btn btn-primary btn-sm">Compare OCR</button>
+            </form>
+            <div id="pg-ocr-result"></div>
+        </div>
+
+        <!-- 3. Description Preview -->
+        <div class="glass p-6 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <h2 class="font-display text-base font-semibold text-txt">3. Description Preview</h2>
+                    <p class="text-xs text-txt-3 mt-0.5">Test your description prompt &amp; providers on a random photo without writing back to Immich.</p>
+                </div>
+                <button hx-get="/preview" hx-target="#preview-container" hx-swap="innerHTML" class="btn btn-ghost btn-sm">Load Random Photo</button>
+            </div>
+            <div id="preview-container"></div>
+        </div>
+    </div>
+
+    <!-- ==================== 4. SETTINGS ==================== -->
+    <div id="tab-settings" class="tab-content hidden space-y-6">
+        <form id="unified-settings-form" hx-post="/settings/unified" hx-target="#unified-save-result" hx-swap="innerHTML"
+              oninput="window.markSettingsDirty()" onchange="window.markSettingsDirty()" class="space-y-6">
+
+            <!-- Sticky Save Bar -->
+            <div class="glass px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 sticky top-3 z-20">
+                <div class="flex items-center gap-3">
+                    <span class="font-display text-sm font-semibold text-txt">Hub Configuration</span>
+                    <span id="unsaved-badge" class="hidden text-[11px] font-mono px-2 py-0.5 rounded bg-base-deep text-warn border border-edge">Unsaved changes</span>
+                    <div id="unified-save-result" class="text-xs font-mono"></div>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+            </div>
+
+            <!-- Section 1: Smart Search & OCR -->
+            <div class="glass p-6 space-y-4">
+                <h3 class="font-display text-sm font-semibold text-txt">Smart Search &amp; OCR Routing</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">Smart Search (Embeddings)</label>
+                        <select name="ml_clip_mode" class="input-field">
+                            <option value="omlx" {% if ml.clip_mode == 'omlx' %}selected{% endif %}>oMLX Multimodal (embeddinggemma-2)</option>
+                            <option value="passthrough" {% if ml.clip_mode == 'passthrough' %}selected{% endif %}>Local Immich ML (Pass-through)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">oMLX Embedding Model</label>
+                        <input name="ml_embed_model" type="text" value="{{ ml.embed_model or 'embeddinggemma-2' }}" class="input-field font-mono text-xs">
+                    </div>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">OCR Engine</label>
+                        <select name="ml_ocr_mode" class="input-field">
+                            <option value="passthrough" {% if ml.ocr_mode != 'vlm_gated' %}selected{% endif %}>Local PP-OCRv5 (Fast)</option>
+                            <option value="vlm_gated" {% if ml.ocr_mode == 'vlm_gated' %}selected{% endif %}>Gated VLM OCR (PP-OCRv5 gate → oMLX VLM)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">OCR VLM Model (oMLX)</label>
+                        <input name="ml_ocr_vlm_model" type="text" value="{{ ml.ocr_vlm_model or 'main' }}" class="input-field font-mono text-xs">
+                    </div>
+                </div>
+                <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer pt-1">
+                    <input name="ml_ocr_vlm_fallback" type="checkbox" value="true" {% if ml.ocr_vlm_fallback %}checked{% endif %}>
+                    Fallback to local PP-OCRv5 when oMLX is offline (unchecked = HTTP 503 so Immich retries later with consistent VLM quality)
+                </label>
+            </div>
+
+            <!-- Section 2: Descriptions & Schedule -->
+            <div class="glass p-6 space-y-4">
+                <h3 class="font-display text-sm font-semibold text-txt">Photo Descriptions &amp; Schedule</h3>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">Schedule Mode</label>
+                        <select name="schedule_mode" class="input-field">
+                            <option value="daily" {% if config.schedule_mode != 'interval' %}selected{% endif %}>Daily at fixed time</option>
+                            <option value="interval" {% if config.schedule_mode == 'interval' %}selected{% endif %}>Every N hours</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">Daily Run Time (local)</label>
+                        <input name="schedule_time" type="time" value="{{ config.schedule_time or '03:00' }}" class="input-field font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-xs text-txt-3 mb-1.5">Interval (hours, if interval mode)</label>
+                        <input name="watch_interval_hours" type="number" min="1" value="{{ config.watch_interval_hours }}" class="input-field">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-xs text-txt-3 mb-1.5">Prompt Template</label>
+                    <textarea name="prompt_template" rows="4" class="input-field font-mono text-xs">{{ config.prompt_template }}</textarea>
+                </div>
+                <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">
+                    <input name="overwrite_existing" type="checkbox" value="true" {% if config.overwrite_existing == 'true' %}checked{% endif %}>
+                    Overwrite existing descriptions in Immich
+                </label>
+            </div>
+
+            <!-- Section 3: Advanced (Collapsed by default) -->
+            <details class="glass p-6">
+                <summary class="font-display text-sm font-semibold text-txt-2 cursor-pointer select-none">
+                    Advanced Settings (Query Prefix, Concurrency, Quality Gate, Upstream URL)
+                </summary>
+                <div class="mt-5 space-y-4">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">EmbeddingGemma Query Prefix</label>
+                            <input name="ml_embed_query_prefix" type="text" value="{{ ml.embed_query_prefix }}" class="input-field font-mono text-xs">
+                            <p class="text-[11px] text-txt-3 mt-1">Internal prompt prefix for EmbeddingGemma 2 search queries. Leave default unless benchmarking.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">Upstream Local ML URL</label>
+                            <input name="ml_upstream_url" type="text" value="{{ ml.upstream_url or 'http://immich_machine_learning:3003' }}" class="input-field font-mono text-xs">
+                            <p class="text-[11px] text-txt-3 mt-1">Used for Facial Recognition (buffalo_l) and fast OCR text detection gate.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">Visual Embed Concurrency Cap (1-8)</label>
+                            <input name="ml_embed_concurrency" type="number" min="1" max="8" value="{{ ml.embed_concurrency or 2 }}" class="input-field">
+                            <p class="text-[11px] text-txt-3 mt-1">Gateway cap. Actual parallelism is also limited by Immich Job Concurrency and oMLX concurrency.</p>
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">OCR VLM Concurrency Cap (1-4)</label>
+                            <input name="ml_ocr_vlm_concurrency" type="number" min="1" max="4" value="{{ ml.ocr_vlm_concurrency or 1 }}" class="input-field">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">OCR VLM Max Image Dimension (px)</label>
+                            <input name="ml_ocr_vlm_max_dim" type="number" min="512" max="4096" value="{{ ml.ocr_vlm_max_dim or 1536 }}" class="input-field">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">OCR Min Score (for description context)</label>
+                            <input name="ocr_min_score" type="number" step="0.05" value="{{ config.ocr_min_score }}" class="input-field">
+                        </div>
+                    </div>
+
+                    <div class="pt-4 border-t border-edge grid grid-cols-2 sm:grid-cols-4 gap-4">
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">Repetition Threshold</label>
+                            <input name="repetition_threshold" type="number" step="0.05" value="{{ config.repetition_threshold }}" class="input-field">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">Min Words</label>
+                            <input name="min_words" type="number" value="{{ config.min_words }}" class="input-field">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">Max Words</label>
+                            <input name="max_words" type="number" value="{{ config.max_words }}" class="input-field">
+                        </div>
+                        <div class="flex items-end pb-1">
+                            <label class="flex items-center gap-2 text-xs text-txt-2 cursor-pointer">
+                                <input name="quality_gate_enabled" type="checkbox" value="true" {% if config.quality_gate_enabled == 'true' %}checked{% endif %}>
+                                Quality Gate
+                            </label>
+                        </div>
+                    </div>
+                </div>
+            </details>
+        </form>
+
+        <!-- Section 4: AI Providers (kept independent with own CRUD) -->
         <div class="glass p-6 space-y-4">
             <div class="flex items-center justify-between">
-                <h2 class="font-display text-base font-semibold text-txt">Live Metrics</h2>
-                <button type="button" hx-get="/ml-gateway/metrics" hx-target="#ml-gateway-metrics" hx-swap="innerHTML"
-                        class="btn btn-ghost btn-sm">Refresh</button>
-            </div>
-            <div id="ml-gateway-metrics" hx-get="/ml-gateway/metrics" hx-trigger="load, every 5s" hx-swap="innerHTML">
-                <span class="text-xs text-txt-3 font-mono">Loading metrics...</span>
-            </div>
-        </div>
-
-        <div class="glass p-6 space-y-4">
-            <h2 class="font-display text-base font-semibold text-txt">Routing &amp; Models</h2>
-            <div id="ml-gateway-settings" hx-get="/ml-gateway/panel" hx-trigger="load" hx-swap="innerHTML">
-                <span class="text-xs text-txt-3 font-mono">Loading settings...</span>
-            </div>
-        </div>
-
-        <div class="glass p-6 space-y-5">
-            <h2 class="font-display text-base font-semibold text-txt">Playground</h2>
-
-            <form hx-post="/ml-gateway/test-embed" hx-target="#embed-test-result" hx-swap="innerHTML"
-                  class="flex flex-wrap gap-2 items-center">
-                <input name="query" type="text" placeholder="Testar busca semântica (ex: gato dormindo no sofá)"
-                       class="input-field flex-1 min-w-[240px]">
-                <button type="submit" class="btn btn-primary btn-sm">Test Embedding</button>
-            </form>
-            <div id="embed-test-result"></div>
-
-            <div class="border-t border-edge pt-4 space-y-3">
-                <form hx-post="/ml-gateway/test-ocr" hx-target="#ocr-test-result" hx-swap="innerHTML"
-                      class="flex flex-wrap gap-2 items-center">
-                    <input name="asset_id" type="text" placeholder="Asset ID opcional (vazio = foto aleatória)"
-                           class="input-field flex-1 min-w-[240px] font-mono text-xs">
-                    <button type="submit" class="btn btn-primary btn-sm">Compare PP-OCRv5 vs Gated VLM OCR</button>
-                </form>
-                <div id="ocr-test-result"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- ==================== SETTINGS ==================== -->
-    <div id="tab-settings" class="tab-content hidden">
-
-        <!-- Provider Cards -->
-        <div class="mb-10">
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3">LLM Providers</h3>
-                <button type="button" onclick="addProviderCard()" class="btn btn-warm btn-sm">+ Add Provider</button>
-            </div>
-            <div id="provider-list" class="space-y-4"
-                 hx-get="/providers" hx-trigger="load" hx-swap="innerHTML">
-                <span class="text-txt-3 text-xs">Loading providers...</span>
-            </div>
-        </div>
-
-        <!-- Separator -->
-        <div class="border-t border-edge mb-8"></div>
-
-        <!-- Global Settings -->
-        <h3 class="text-xs font-mono uppercase tracking-widest text-txt-3 mb-6">Global Settings</h3>
-        <form hx-post="/settings" hx-target="#settings-result" hx-swap="innerHTML"
-              hx-trigger="change delay:500ms, keyup delay:1s from:textarea"
-              class="space-y-6 max-w-2xl">
-
-            <div>
-                <label class="block text-sm text-txt-2 mb-2">Prompt Template</label>
-                <textarea name="prompt_template" rows="5" class="input-field font-mono text-xs leading-relaxed">{{ config.prompt_template }}</textarea>
-                <p class="text-txt-3 text-xs mt-2">Context (location, date, camera, people, OCR, nearby) is prepended automatically.</p>
-            </div>
-
-            <div class="grid grid-cols-3 gap-4">
                 <div>
-                    <label class="block text-xs text-txt-3 mb-1.5">OCR Min Score</label>
-                    <input name="ocr_min_score" type="number" step="0.1" value="{{ config.ocr_min_score }}" class="input-field">
+                    <h3 class="font-display text-sm font-semibold text-txt">AI Providers</h3>
+                    <p class="text-xs text-txt-3 mt-0.5">OpenAI-compatible endpoints shared by Descriptions, Embeddings, and VLM OCR.</p>
                 </div>
-                <div>
-                    <label class="block text-xs text-txt-3 mb-1.5">Max People</label>
-                    <input name="max_people" type="number" value="{{ config.max_people }}" class="input-field">
-                </div>
-                <div>
-                    <label class="block text-xs text-txt-3 mb-1.5">Nearby Window (min)</label>
-                    <input name="nearby_window_minutes" type="number" value="{{ config.nearby_window_minutes }}" class="input-field">
-                </div>
+                <button type="button" onclick="addProviderCard()" class="btn btn-ghost btn-sm">+ Add Provider</button>
             </div>
-
-            <!-- Quality Gate -->
-            <div class="border-t border-edge pt-5 mt-2">
-                <h4 class="text-xs font-mono uppercase tracking-widest text-txt-3 mb-4">Quality Gate</h4>
-                <div class="grid grid-cols-4 gap-4">
-                    <div>
-                        <label class="block text-xs text-txt-3 mb-1.5">Repetition Threshold</label>
-                        <input name="repetition_threshold" type="number" step="0.05" min="0" max="1"
-                               value="{{ config.repetition_threshold }}" class="input-field">
-                        <p class="text-txt-3 mt-1" style="font-size:10px">0.0-1.0 — reject above</p>
-                    </div>
-                    <div>
-                        <label class="block text-xs text-txt-3 mb-1.5">Min Words</label>
-                        <input name="min_words" type="number" min="1"
-                               value="{{ config.min_words }}" class="input-field">
-                        <p class="text-txt-3 mt-1" style="font-size:10px">Reject shorter</p>
-                    </div>
-                    <div>
-                        <label class="block text-xs text-txt-3 mb-1.5">Max Words</label>
-                        <input name="max_words" type="number" min="1"
-                               value="{{ config.max_words }}" class="input-field">
-                        <p class="text-txt-3 mt-1" style="font-size:10px">Reject longer</p>
-                    </div>
-                    <div class="flex items-end pb-4">
-                        <label class="flex items-center gap-2.5 text-sm text-txt-2 cursor-pointer">
-                            <input name="quality_gate_enabled" type="checkbox" value="true"
-                                {% if config.quality_gate_enabled == 'true' %}checked{% endif %}>
-                            Enable quality gate
-                        </label>
-                    </div>
-                </div>
+            <div id="provider-list" hx-get="/providers" hx-trigger="load" hx-swap="innerHTML" class="space-y-4">
+                <span class="text-xs text-txt-3 font-mono">Loading providers...</span>
             </div>
-
-            <div class="grid grid-cols-2 gap-4">
-                <div>
-                    <label class="block text-xs text-txt-3 mb-1.5">Watch Interval (hours)</label>
-                    <input name="watch_interval_hours" type="number" value="{{ config.watch_interval_hours }}" class="input-field">
-                </div>
-                <div class="flex items-end pb-1">
-                    <label class="flex items-center gap-2.5 text-sm text-txt-2 cursor-pointer">
-                        <input name="overwrite_existing" type="checkbox" value="true"
-                            {% if config.overwrite_existing == 'true' %}checked{% endif %}>
-                        Overwrite existing descriptions
-                    </label>
-                </div>
-            </div>
-
-            <div id="settings-result" class="text-xs font-mono"></div>
-        </form>
-    </div>
-
-    <!-- ==================== ASSETS ==================== -->
-    <div id="tab-assets" class="tab-content hidden">
-        <div class="flex gap-2 mb-5">
-            <button hx-get="/assets" hx-target="#assets-table" hx-swap="innerHTML"
-                class="btn btn-ghost btn-sm">All</button>
-            <button hx-get="/assets?status=done" hx-target="#assets-table" hx-swap="innerHTML"
-                class="btn btn-ghost btn-sm text-ok">Done</button>
-            <button hx-get="/assets?status=failed" hx-target="#assets-table" hx-swap="innerHTML"
-                class="btn btn-ghost btn-sm text-err">Failed</button>
-            <button hx-get="/assets?status=skipped" hx-target="#assets-table" hx-swap="innerHTML"
-                class="btn btn-ghost btn-sm text-warn">Skipped</button>
-        </div>
-
-        <div id="assets-table" class="glass p-5"
-             hx-get="/assets" hx-trigger="load, every 5s [!document.querySelector('.asset-detail:not(.hidden)')]" hx-swap="innerHTML">
-            <span class="text-txt-3 text-xs">Loading...</span>
-        </div>
-    </div>
-
-    <!-- ==================== PREVIEW ==================== -->
-    <div id="tab-preview" class="tab-content hidden">
-        <div class="flex items-center justify-between mb-5">
-            <p class="text-txt-2 text-sm">
-                Test descriptions on random assets before batch processing.</p>
-            <button hx-get="/preview" hx-target="#preview-content" hx-swap="innerHTML"
-                class="btn btn-ghost btn-sm">Refresh</button>
-        </div>
-        <div id="preview-content" hx-get="/preview" hx-trigger="intersect once" hx-swap="innerHTML">
-            <p class="text-txt-3 text-xs">Loading samples...</p>
         </div>
     </div>
 
 </div>
 
-<!-- Tailwind CDN safelist: classes used only in dynamic partials must appear in initial HTML -->
+<!-- Tailwind CDN safelist -->
 <div class="hidden bg-base-deep bg-base-card bg-base-raised border-edge-hover
             text-ok text-err text-warn text-warm text-txt text-txt-2 text-txt-3
             dot dot-ok dot-err dot-warn dot-pulse
             stat-glow-ok stat-glow-err stat-glow-warn stat-glow-warm
             progress-active font-display font-mono
-            w-36 h-36 max-h-64 gap-5"></div>
+            w-36 h-36 max-h-64 gap-5 grid-cols-1 md:grid-cols-3 sm:grid-cols-4"></div>
 
 <script>
 function showTab(name, btn) {
@@ -665,6 +630,15 @@ function showTab(name, btn) {
     document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
     btn.classList.add('active');
 }
+
+window.markSettingsDirty = function() {
+    const b = document.getElementById('unsaved-badge');
+    if (b) b.classList.remove('hidden');
+};
+window.markSettingsClean = function() {
+    const b = document.getElementById('unsaved-badge');
+    if (b) b.classList.add('hidden');
+};
 
 let _providerCounter = 0;
 function addProviderCard() {
@@ -688,47 +662,24 @@ function addProviderCard() {
                   hx-target="#models-${uid}" hx-swap="innerHTML"
                   class="btn btn-ghost btn-sm whitespace-nowrap">Validate</button>
         </div>
-        <div>
-          <label class="block text-xs text-txt-3 mb-1.5">Model</label>
-          <div id="models-${uid}" class="flex gap-2">
-            <input name="model" value="" placeholder="model name" class="input-field flex-1">
-          </div>
+        <input name="api_key" type="password" value="" placeholder="sk-... (optional)" class="input-field">
+        <div id="models-${uid}">
+          <input name="model" value="" placeholder="model name" class="input-field">
         </div>
-        <div>
-          <label class="block text-xs text-txt-3 mb-1.5">API Key</label>
-          <div class="flex gap-2 items-center">
-            <input type="password" name="api_key" value="" placeholder="sk-... (optional, for hosted APIs)"
-                   autocomplete="off" class="input-field flex-1 font-mono">
-          </div>
+        <div class="grid grid-cols-4 gap-3">
+          <div><label class="block text-xs text-txt-3 mb-1">Workers</label><input name="concurrency" type="number" value="2" class="input-field"></div>
+          <div><label class="block text-xs text-txt-3 mb-1">Timeout</label><input name="timeout" type="number" value="120" class="input-field"></div>
+          <div><label class="block text-xs text-txt-3 mb-1">Max Tokens</label><input name="max_tokens" type="number" value="500" class="input-field"></div>
+          <div><label class="block text-xs text-txt-3 mb-1">Temp</label><input name="temperature" type="number" step="0.1" value="0.7" class="input-field"></div>
         </div>
-        <details class="text-xs">
-          <summary class="text-txt-3 cursor-pointer hover:text-txt-2 text-xs">Parameters</summary>
-          <div class="grid grid-cols-4 gap-3 mt-3">
-            <div><label class="block text-txt-3 mb-1 text-xs">Concurrency</label>
-              <input name="concurrency" type="number" value="4" class="input-field text-xs"></div>
-            <div><label class="block text-txt-3 mb-1 text-xs">Timeout (s)</label>
-              <input name="timeout" type="number" value="120" class="input-field text-xs"></div>
-            <div><label class="block text-txt-3 mb-1 text-xs">Max Tokens</label>
-              <input name="max_tokens" type="number" value="500" class="input-field text-xs"></div>
-            <div><label class="block text-txt-3 mb-1 text-xs">Temperature</label>
-              <input name="temperature" type="number" step="0.05" value="0.7" class="input-field text-xs"></div>
-          </div>
-          <div class="mt-3">
-            <label class="block text-txt-3 mb-1 text-xs">Extra request body params (JSON, merged into every request)</label>
-            <textarea name="extra_params" rows="6" spellcheck="false"
-                      class="input-field text-xs font-mono w-full">{"top_k": 40, "top_p": 0.95, "min_p": 0.05, "repeat_penalty": 1.1, "reasoning_format": "none"}</textarea>
-          </div>
-        </details>
-        <div id="test-result-${uid}" class="text-xs"></div>
-        <div class="flex gap-2 items-center">
-          <button type="button" hx-post="/providers/test" hx-include="closest form"
-                  hx-target="#test-result-${uid}" hx-swap="innerHTML"
-                  class="btn btn-ghost btn-sm">Test</button>
-          <button type="submit" class="btn btn-warm btn-sm">Save</button>
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="this.closest('.provider-card').remove()" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Save Provider</button>
         </div>
-      </form>`;
-    list.appendChild(card);
-    htmx.process(card);
+      </form>
+    `;
+    list.prepend(card);
+    if (window.htmx) htmx.process(card);
 }
 </script>
 </body>

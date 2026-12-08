@@ -68,6 +68,8 @@ DEFAULT_CONFIG = {
     "repetition_threshold": "0.3",
     "min_words": "10",
     "max_words": "300",
+    "schedule_mode": "daily",
+    "schedule_time": "03:00",
     "watch_interval_hours": "24",
     "ocr_min_score": "0.5",
     "max_people": "8",
