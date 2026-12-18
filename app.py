@@ -1013,10 +1013,12 @@ async def asset_detail(asset_id: str):
 
 @app.get("/assets/{asset_id}/thumbnail")
 async def asset_thumbnail(asset_id: str):
-    """Proxy Immich thumbnail."""
+    """Proxy Immich thumbnail (supports multi-account cleaner items)."""
     if not immich:
         return Response(status_code=503)
     thumb = await immich.get_thumbnail(asset_id)
+    if not thumb and cleaner:
+        thumb = await cleaner.get_thumbnail_for_asset(asset_id)
     if not thumb:
         return Response(status_code=404)
     return Response(content=thumb, media_type="image/jpeg")
@@ -1524,6 +1526,12 @@ async def save_unified_settings(request: Request):
             state_db.set_config("ml_ocr_vlm_max_dim", str(d))
         except ValueError:
             errors.append("ml_ocr_vlm_max_dim must be 512-4096")
+    if "ml_ocr_gate_min_score" in form:
+        try:
+            gs = max(0.0, min(0.99, float(str(form["ml_ocr_gate_min_score"]).strip())))
+            state_db.set_config("ml_ocr_gate_min_score", f"{gs:.2f}")
+        except ValueError:
+            errors.append("ml_ocr_gate_min_score must be 0.0-0.99")
     state_db.set_config("ml_ocr_vlm_fallback", "true" if "ml_ocr_vlm_fallback" in form else "false")
     if "ml_upstream_url" in form and str(form["ml_upstream_url"]).strip():
         state_db.set_config("ml_upstream_url", str(form["ml_upstream_url"]).strip())
@@ -1715,12 +1723,13 @@ async def cleaner_panel():
         dt = escape((item["file_created_at"] or "")[:10])
         mreason = escape(item["match_reason"] or "")
         vreason = escape(item["vlm_reason"] or "")
+        acct = escape(item.get("account_label") or "Primary")
         cards.append(
             '<div class="bg-base-deep rounded-lg p-3 border border-edge flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">'
             '<div class="flex items-center gap-3 min-w-0">'
             f'<img src="/assets/{aid}/thumbnail" class="w-16 h-16 object-cover rounded border border-edge shrink-0" loading="lazy">'
             '<div class="text-xs space-y-1 min-w-0">'
-            f'<div class="font-mono text-txt truncate">{fname} <span class="text-txt-3">· {dt}</span></div>'
+            f'<div class="font-mono text-txt truncate">{fname} <span class="text-txt-3">· {dt} · {acct}</span></div>'
             f'<div class="text-txt-3">{mreason}</div>'
             f'<div class="text-warm">{vreason}</div>'
             '</div></div>'
@@ -1805,6 +1814,76 @@ async def cleaner_archive_all():
     if ids:
         await cleaner.archive_assets(ids)
     return await cleaner_panel()
+
+
+def _render_cleaner_accounts(flash_msg: str = "", flash_err: str = "") -> HTMLResponse:
+    accounts = cleaner.list_accounts(include_secrets=False) if cleaner else []
+    rows_html = [
+        '<div class="flex items-center justify-between bg-base-deep rounded px-3 py-2 border border-edge text-xs">'
+        '<div><span class="font-mono text-txt font-medium">Primary</span> '
+        '<span class="text-txt-3 font-mono">(IMMICH_API_KEY env)</span></div>'
+        '<span class="text-ok font-mono">Active</span></div>'
+    ]
+    for acc in accounts:
+        lbl = escape(acc["label"])
+        last4 = escape(acc["api_key_last4"])
+        aid = acc["id"]
+        rows_html.append(
+            '<div class="flex items-center justify-between bg-base-deep rounded px-3 py-2 border border-edge text-xs">'
+            f'<div><span class="font-mono text-txt font-medium">{lbl}</span> '
+            f'<span class="text-txt-3 font-mono">(****{last4})</span></div>'
+            f'<button hx-post="/cleaner/accounts/{aid}/delete" hx-target="#cleaner-accounts-panel" hx-swap="innerHTML" '
+            f'hx-confirm="Remove account {lbl} from TikTok Cleaner?" '
+            'class="btn btn-ghost btn-sm text-err">Remove</button></div>'
+        )
+    flash = ""
+    if flash_msg:
+        flash = f'<div class="text-xs font-mono text-ok">{escape(flash_msg)}</div>'
+    elif flash_err:
+        flash = f'<div class="text-xs font-mono text-err">{escape(flash_err)}</div>'
+
+    return HTMLResponse(
+        '<div class="glass p-5 space-y-4">'
+        '<div>'
+        '<h3 class="font-display text-sm font-semibold text-txt">Immich Accounts (Multi-User Cleaner)</h3>'
+        '<p class="text-xs text-txt-3 mt-0.5">Add additional Immich user API keys (encrypted at rest) so daily scans also clean family libraries.</p>'
+        '</div>'
+        f'{flash}'
+        f'<div class="space-y-2">{"".join(rows_html)}</div>'
+        '<form hx-post="/cleaner/accounts" hx-target="#cleaner-accounts-panel" hx-swap="innerHTML" '
+        'class="flex flex-wrap gap-2 pt-2 border-t border-edge">'
+        '<input name="label" type="text" placeholder="Account name (optional, auto-detected)" class="input-field flex-1 min-w-[160px] text-xs">'
+        '<input name="api_key" type="password" required placeholder="Immich user API key" class="input-field flex-1 min-w-[220px] font-mono text-xs">'
+        '<button type="submit" class="btn btn-primary btn-sm">Add Account</button>'
+        '</form></div>'
+    )
+
+
+@app.get("/cleaner/accounts", response_class=HTMLResponse)
+async def cleaner_accounts_get():
+    return _render_cleaner_accounts()
+
+
+@app.post("/cleaner/accounts", response_class=HTMLResponse)
+async def cleaner_accounts_add(request: Request):
+    form = await request.form()
+    label = str(form.get("label") or "").strip()
+    api_key = str(form.get("api_key") or "").strip()
+    if not api_key:
+        return _render_cleaner_accounts(flash_err="API key is required.")
+    try:
+        user_info = await cleaner.validate_api_key(api_key)
+        resolved_label = label or user_info.get("name") or user_info.get("email") or "User"
+        cleaner.add_account(resolved_label, api_key)
+        return _render_cleaner_accounts(flash_msg=f"Account '{resolved_label}' verified and saved.")
+    except Exception as e:
+        return _render_cleaner_accounts(flash_err=f"API key validation failed: {e}")
+
+
+@app.post("/cleaner/accounts/{account_id}/delete", response_class=HTMLResponse)
+async def cleaner_accounts_delete(account_id: int):
+    cleaner.delete_account(account_id)
+    return _render_cleaner_accounts(flash_msg="Account removed.")
 
 
 if __name__ == "__main__":

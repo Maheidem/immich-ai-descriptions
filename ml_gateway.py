@@ -31,9 +31,10 @@ from PIL import Image
 logger = logging.getLogger("custom-ai-desc.ml-gateway")
 
 OCR_VLM_PROMPT = (
-    "Transcreva todo o texto legível visível nesta imagem, preservando acentos, "
-    "números e quebras de linha. Retorne APENAS o texto transcrito, sem comentários, "
-    "sem markdown e sem explicações. Se não houver texto legível, retorne vazio."
+    "Extraia APENAS o texto realmente escrito/impresso visível nesta imagem, "
+    "preservando acentos, números e quebras de linha. "
+    "NÃO descreva a imagem, NÃO explique nada, NÃO use markdown. "
+    "Se NÃO houver nenhum texto legível na imagem, responda EXATAMENTE: NO_TEXT"
 )
 
 DEFAULT_ML_CONFIG = {
@@ -47,6 +48,7 @@ DEFAULT_ML_CONFIG = {
     "ml_ocr_vlm_concurrency": "1",
     "ml_ocr_vlm_fallback": "false",                        # "false" -> 503 on oMLX down; "true" -> local PP-OCRv5
     "ml_ocr_vlm_max_dim": "1536",
+    "ml_ocr_gate_min_score": "0.65",
     "ml_upstream_url": os.environ.get("UPSTREAM_ML_URL", "http://immich_machine_learning:3003"),
 }
 
@@ -64,6 +66,7 @@ class GatewaySettings:
     ocr_vlm_concurrency: int
     ocr_vlm_fallback: bool
     ocr_vlm_max_dim: int
+    ocr_gate_min_score: float
     upstream_url: str
 
 
@@ -151,9 +154,39 @@ def _union_normalized_box(boxes: list[Any], width: int, height: int) -> list[flo
     return [x1, y1, x2, y1, x2, y2, x1, y2]
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_NO_TEXT_SENTINEL_RE = re.compile(r"^[\s`\"'\[\(]*no[_\s-]*text[\s`\"'\]\)\.\!]*$", re.IGNORECASE)
+_OCR_META_NOISE_RE = re.compile(
+    r"(?:"
+    r"\bthe user wants(?: me)? to\b"
+    r"|\blooking at the image\b"
+    r"|\blet me look\b"
+    r"|\bthe image (?:does not|doesn't) contain\b"
+    r"|\bthe image you provided\b"
+    r"|\bno (?:legible|readable|visible) text\b"
+    r"|\bthere is no (?:legible|readable|visible)?\s*text\b"
+    r"|\boutput is an empty string\b"
+    r"|\bsince there is no (?:legible|readable)?\s*text\b"
+    r"|\banalisando a imagem\b"
+    r"|\bap[oó]s uma an[aá]lise\b"
+    r"|\bo usu[aá]rio (?:wants|me pediu|pediu|quer|deseja|forneceu)\b"
+    r"|\bthe image shows\b"
+    r"|\bretornar vazio\b"
+    r"|\bresposta deve ser vazia\b"
+    r"|^\[?empty\]?$"
+    r"|\ba imagem n[aã]o cont[eé]m\b"
+    r"|\ba imagem mostra\b"
+    r"|\bn[aã]o h[aá](?: nenhum)? texto\b"
+    r"|\bcomo n[aã]o h[aá] texto\b"
+    r"|\bretorne vazio\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _clean_vlm_ocr_lines(raw_text: str) -> list[str]:
-    """Strip optional markdown code fences and split into non-empty lines."""
-    text = (raw_text or "").strip()
+    """Strip think blocks, code fences, NO_TEXT sentinel, and refusal/CoT chatter."""
+    text = _THINK_BLOCK_RE.sub("", raw_text or "").strip()
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):
@@ -161,10 +194,20 @@ def _clean_vlm_ocr_lines(raw_text: str) -> list[str]:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return [
+    if not text or _NO_TEXT_SENTINEL_RE.match(text):
+        return []
+    raw_lines = [
         line.strip()
         for line in text.splitlines()
         if line.strip() and re.search(r"[A-Za-z0-9\u00C0-\u024F]", line)
+    ]
+    if not raw_lines:
+        return []
+    if _OCR_META_NOISE_RE.search(raw_lines[0]):
+        return []
+    return [
+        ln for ln in raw_lines
+        if not _NO_TEXT_SENTINEL_RE.match(ln) and not _OCR_META_NOISE_RE.search(ln)
     ]
 
 
@@ -247,6 +290,10 @@ class MLGateway:
             self._vlm_ocr_sem = asyncio.Semaphore(vlm_conc)
 
         max_dim = _int_clamped(cfg["ml_ocr_vlm_max_dim"], 1536, 512, 4096)
+        try:
+            gate_min_score = max(0.0, min(0.99, float(str(cfg["ml_ocr_gate_min_score"]).strip())))
+        except (TypeError, ValueError):
+            gate_min_score = 0.65
         vlm_fallback = str(cfg["ml_ocr_vlm_fallback"]).strip().lower() in ("true", "1", "yes", "on")
 
         return GatewaySettings(
@@ -261,6 +308,7 @@ class MLGateway:
             ocr_vlm_concurrency=vlm_conc,
             ocr_vlm_fallback=vlm_fallback,
             ocr_vlm_max_dim=max_dim,
+            ocr_gate_min_score=gate_min_score,
             upstream_url=(cfg["ml_upstream_url"] or "http://immich_machine_learning:3003").strip().rstrip("/"),
         )
 
@@ -345,10 +393,22 @@ class MLGateway:
                 {"ocr": {"detection": det_spec}}, image_bytes, None, cfg, record_metrics=False
             )
             gate_ocr = gate_resp.get("ocr") or {}
-            boxes = gate_ocr.get("boxes") or []
-            scores = gate_ocr.get("scores") or []
+            raw_boxes = gate_ocr.get("boxes") or []
+            raw_scores = gate_ocr.get("scores") or []
             if "imageWidth" in gate_resp and "imageHeight" in gate_resp:
                 dims = (int(gate_resp["imageWidth"]), int(gate_resp["imageHeight"]))
+
+            if raw_boxes and raw_scores and len(raw_boxes) == len(raw_scores) and cfg.ocr_gate_min_score > 0:
+                kept = [
+                    (b, float(s))
+                    for b, s in zip(raw_boxes, raw_scores)
+                    if float(s) >= cfg.ocr_gate_min_score
+                ]
+                boxes = [b for b, _ in kept]
+                scores = [s for _, s in kept]
+            else:
+                boxes = raw_boxes
+                scores = raw_scores
 
             if not boxes:
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -376,7 +436,7 @@ class MLGateway:
                 ],
             }],
             "max_tokens": 1024,
-            "temperature": 0.7,
+            "temperature": 0.2,
             "top_p": 0.8,
             "top_k": 20,
             "min_p": 0.0,
@@ -574,6 +634,7 @@ class MLGateway:
             "ocr_vlm_concurrency": cfg.ocr_vlm_concurrency,
             "ocr_vlm_fallback": cfg.ocr_vlm_fallback,
             "ocr_vlm_max_dim": cfg.ocr_vlm_max_dim,
+            "ocr_gate_min_score": cfg.ocr_gate_min_score,
             "upstream_url": cfg.upstream_url,
             "has_api_key": bool(cfg.embed_api_key),
             "tasks": {k: m.to_dict() for k, m in self.metrics.items()},

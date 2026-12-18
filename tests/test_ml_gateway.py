@@ -293,3 +293,74 @@ async def test_ocr_vlm_gated_fallback_to_upstream_when_enabled(tmp_path):
     assert upstream_calls == 2
     assert res["ocr"]["text"] == ["fallback ok"]
     db.close()
+
+
+@pytest.mark.anyio
+async def test_ocr_gate_min_score_skips_weak_detections(tmp_path):
+    db = _make_state_db(tmp_path)
+    db.set_config("ml_ocr_mode", "vlm_gated")
+    db.set_config("ml_ocr_gate_min_score", "0.65")
+    called_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "ocr": {
+                    "boxes": [[[10, 20], [50, 20], [50, 40], [10, 40]]],
+                    "scores": [0.48],
+                },
+                "imageWidth": 100,
+                "imageHeight": 80,
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    gw = MLGateway(state_db=db, client=client)
+
+    entries = json.dumps({
+        "ocr": {
+            "detection": {"modelName": "LATIN__PP-OCRv5_mobile"},
+            "recognition": {"modelName": "LATIN__PP-OCRv5_mobile"},
+        }
+    })
+    res = await gw.predict(entries_raw=entries, image_bytes=_make_image_bytes("JPEG", (100, 80)))
+    assert len(called_urls) == 1
+    assert res["ocr"] == {"box": [], "text": [], "boxScore": [], "textScore": []}
+    assert gw.metrics["ocr_gate_skipped"].count == 1
+    assert gw.metrics["ocr_vlm"].count == 0
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_ocr_vlm_no_text_sentinel_and_cot_filter(tmp_path):
+    db = _make_state_db(tmp_path)
+    db.set_config("ml_ocr_mode", "vlm_gated")
+    replies = iter([
+        "NO_TEXT",
+        "The user wants me to transcribe readable text.\nLooking at the image: two cats on a couch.",
+        "Analisando a imagem, não há nenhum texto legível.",
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "immich_machine_learning" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"ocr": {"boxes": [[[10, 20], [90, 20], [90, 60], [10, 60]]], "scores": [0.85]}, "imageWidth": 100, "imageHeight": 100},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": next(replies)}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    gw = MLGateway(state_db=db, client=client)
+    entries = json.dumps({
+        "ocr": {
+            "detection": {"modelName": "LATIN__PP-OCRv5_mobile"},
+            "recognition": {"modelName": "LATIN__PP-OCRv5_mobile"},
+        }
+    })
+
+    for _ in range(3):
+        res = await gw.predict(entries_raw=entries, image_bytes=_make_image_bytes("JPEG", (100, 100)))
+        assert res["ocr"] == {"box": [], "text": [], "boxScore": [], "textScore": []}
+    db.close()

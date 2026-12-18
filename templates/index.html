@@ -419,9 +419,12 @@
     </div>
 
     <!-- ==================== CLEANER ==================== -->
-    <div id="tab-cleaner" class="tab-content hidden">
+    <div id="tab-cleaner" class="tab-content hidden space-y-5">
         <div id="cleaner-panel" hx-get="/cleaner/panel" hx-trigger="load, every 5s" hx-swap="innerHTML">
             <div class="glass p-6 text-xs text-txt-3 font-mono">Loading TikTok Cleaner...</div>
+        </div>
+        <div id="cleaner-accounts-panel" hx-get="/cleaner/accounts" hx-trigger="load" hx-swap="innerHTML">
+            <div class="glass p-5 text-xs text-txt-3 font-mono">Loading Immich accounts...</div>
         </div>
     </div>
 
@@ -602,6 +605,10 @@
                         <div>
                             <label class="block text-xs text-txt-3 mb-1">OCR VLM Max Image Dimension (px)</label>
                             <input name="ml_ocr_vlm_max_dim" type="number" min="512" max="4096" value="{{ ml.ocr_vlm_max_dim or 1536 }}" class="input-field">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-txt-3 mb-1">OCR Gate Min Detection Score (0.0-0.99)</label>
+                            <input name="ml_ocr_gate_min_score" type="number" step="0.05" min="0.0" max="0.99" value="{{ ml.ocr_gate_min_score if ml.ocr_gate_min_score is defined else 0.65 }}" class="input-field">
                         </div>
                         <div>
                             <label class="block text-xs text-txt-3 mb-1">OCR Min Score (for description context)</label>
